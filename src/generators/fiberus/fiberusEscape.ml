@@ -31,7 +31,14 @@ let can_stack_alloc_class (c : tclass) : bool =
   (* Must not extend another class (so it has _obj directly, not _parent) *)
   (match c.cl_super with
   | None -> true
-  | Some _ -> false)
+  | Some _ -> false) &&
+  (* Must not have GC-pointer fields. Stack-allocated containers are invisible
+     to the GC root walker (no GCFrame slot, not in any nursery superblock), so
+     any nursery pointer they hold can be reclaimed on the next minor collect —
+     leaving a dangling field. Route such classes through normal heap allocation
+     instead, where the marker dispatches markFunc transparently.
+     Ported from fiberus-gc-rework-4 commit 2d2e2302d. *)
+  not (FiberusGenClass.needs_mark_function c)
 
 (* Analyze a function and return a set of variable IDs that can be stack-allocated *)
 let analyze_escapes (f : tfunc) : (int, tclass) Hashtbl.t =
@@ -242,6 +249,21 @@ let analyze_fiber_captures (f : tfunc) : (int, unit) Hashtbl.t * bool =
   let fiber_mature = Hashtbl.create 16 in    (* result: vars needing mature allocation *)
   let this_needs_mature = ref false in
 
+  (* Check if expression is a shared container (static field, this.field, or
+     fiber_mature var). Recursively checks nested chains like _gthis.sharedPool.
+     Ported from fiberus-gc-rework-4. *)
+  let rec is_shared_container e =
+    match e.eexpr with
+    | TField (_, FStatic (_, cf)) ->
+        (match cf.cf_kind with Var _ -> true | _ -> false)
+    | TField (base, FInstance _) -> is_shared_container base
+    | TConst TThis -> true
+    | TLocal v ->
+        Hashtbl.mem this_aliases v.v_id || Hashtbl.mem fiber_mature v.v_id
+    | TCast (inner, _) | TParenthesis inner -> is_shared_container inner
+    | _ -> false
+  in
+
   let rec scan e =
     match e.eexpr with
     (* Track variable initialized from an allocation *)
@@ -250,18 +272,22 @@ let analyze_fiber_captures (f : tfunc) : (int, unit) Hashtbl.t * bool =
         | TNew _ ->
             Hashtbl.replace alloc_vars v.v_id ()
         | TCall _ ->
-            (* Runtime type constructors: Counter.create(), fib_array_new, etc. *)
             Hashtbl.replace alloc_vars v.v_id ()
         | TArrayDecl _ ->
-            (* Array literal: var a = []; or var a = [1,2,3]; *)
             Hashtbl.replace alloc_vars v.v_id ()
         | TObjectDecl _ ->
-            (* Anonymous object literal *)
             Hashtbl.replace alloc_vars v.v_id ()
         | TConst TThis ->
-            (* _gthis = this — track as this-alias so we can propagate to _new() *)
             Hashtbl.replace alloc_vars v.v_id ();
             Hashtbl.replace this_aliases v.v_id ()
+        | TLocal src when Hashtbl.mem fiber_mature src.v_id ->
+            (* Propagate: var assigned from a shared variable inherits shared status *)
+            Hashtbl.replace alloc_vars v.v_id ();
+            Hashtbl.replace fiber_mature v.v_id ()
+        | TField ({ eexpr = TLocal obj }, _) when Hashtbl.mem fiber_mature obj.v_id ->
+            (* Propagate: var read from a field of a shared object is shared *)
+            Hashtbl.replace alloc_vars v.v_id ();
+            Hashtbl.replace fiber_mature v.v_id ()
         | _ -> ());
         scan init
 
@@ -287,10 +313,67 @@ let analyze_fiber_captures (f : tfunc) : (int, unit) Hashtbl.t * bool =
         scan callee;
         List.iter scan args
 
+    (* Detect shared container store pattern: sharedMap.set(key, value) — the
+       value var becomes shared. Covers StaticClass.map.set, this.cache.set,
+       _gthis.pool.set, etc. Ported from fiberus-gc-rework-4. *)
+    | TCall ({ eexpr = TField (map_expr, FInstance (_, _, { cf_name = "set" })) }, [_key; value])
+      when is_shared_container map_expr ->
+        (match value.eexpr with
+        | TLocal v when Hashtbl.mem alloc_vars v.v_id ->
+            Hashtbl.replace fiber_mature v.v_id ()
+        | _ -> ());
+        Type.iter scan e
+
+    (* Detect transitive sharing: method call on an already-shared variable.
+       Any alloc_var argument becomes mature too (e.g., pool.send(newObj)). *)
+    | TCall ({ eexpr = TField ({ eexpr = TLocal obj_var }, _) }, args)
+      when Hashtbl.mem fiber_mature obj_var.v_id ->
+        List.iter (fun arg ->
+          let rec mark_locals e =
+            match e.eexpr with
+            | TLocal v when Hashtbl.mem alloc_vars v.v_id ->
+                Hashtbl.replace fiber_mature v.v_id ()
+            | _ -> Type.iter mark_locals e
+          in
+          mark_locals arg
+        ) args;
+        Type.iter scan e
+
+    (* Detect: sharedObj.field = value — value becomes mature *)
+    | TBinop (OpAssign, { eexpr = TField ({ eexpr = TLocal obj_var }, _) }, value)
+      when Hashtbl.mem fiber_mature obj_var.v_id ->
+        (match value.eexpr with
+        | TLocal v when Hashtbl.mem alloc_vars v.v_id ->
+            Hashtbl.replace fiber_mature v.v_id ()
+        | TArray ({ eexpr = TLocal arr_var }, _) when Hashtbl.mem alloc_vars arr_var.v_id ->
+            Hashtbl.replace fiber_mature arr_var.v_id ()
+        | _ -> ());
+        Type.iter scan e
+
     (* Default: recurse into sub-expressions *)
     | _ -> Type.iter scan e
   in
   scan f.tf_expr;
+
+  (* Pass 2: arrays whose elements were marked mature in pass 1 also need
+     their `.push(value)` arguments marked mature. Two-pass because the array
+     must be known fiber_mature before we can propagate to its pushes. *)
+  let rec scan2 e =
+    match e.eexpr with
+    | TCall ({ eexpr = TField ({ eexpr = TLocal arr_var }, FInstance (_, _, { cf_name = "push" })) }, [value])
+      when Hashtbl.mem fiber_mature arr_var.v_id ->
+        let rec mark_locals e =
+          match e.eexpr with
+          | TLocal v when Hashtbl.mem alloc_vars v.v_id ->
+              Hashtbl.replace fiber_mature v.v_id ()
+          | _ -> Type.iter mark_locals e
+        in
+        mark_locals value;
+        Type.iter scan2 e
+    | _ -> Type.iter scan2 e
+  in
+  scan2 f.tf_expr;
+
   (fiber_mature, !this_needs_mature)
 
 (* Result type for escape analysis of a function *)
