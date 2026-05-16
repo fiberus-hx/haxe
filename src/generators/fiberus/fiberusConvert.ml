@@ -3104,6 +3104,16 @@ and convert_field_assign ctx e1 e2 pos =
         && effective_lhs_tc <> TCFibDynamic in
       let needs_dyn_barrier = is_instance_field && needs_write_barrier_tc rhs_tc
         && effective_lhs_tc = TCFibDynamic in
+      (* When obj is reached through a Dynamic-typed slot (e.g. generic-erased
+       * container field like `q:ListNode<T>` storing as FibDynamic), obj_expr's
+       * C type is TCFibDynamic but the WB macros expect a void*-compatible
+       * pointer.  Extract via fib_dynamic_to_object so the macro receives
+       * the actual container object pointer rather than the tagged-union value. *)
+      let wb_obj_expr =
+        if obj_expr.ctype = TCFibDynamic then
+          mk_expr (TCECall (TCTFunc "fib_dynamic_to_object", [obj_expr])) TCFibObject
+        else obj_expr
+      in
       if needs_ptr_barrier then begin
         (* Emit: (FIBRIX_SATB_LOG(obj->field), FIBRIX_WRITE_BARRIER(obj, rhs), obj->field = rhs)
          * SATB deletion barrier: log old value before overwrite for concurrent marking.
@@ -3120,7 +3130,7 @@ and convert_field_assign ctx e1 e2 pos =
             rhs, seq_stmts
         in
         let satb_log = mk_expr (TCECall (TCTMacro "FIBRIX_SATB_LOG", [lhs_expr])) TCVoid in
-        let barrier = mk_expr (TCECall (TCTMacro "FIBRIX_WRITE_BARRIER", [obj_expr; rhs])) TCVoid in
+        let barrier = mk_expr (TCECall (TCTMacro "FIBRIX_WRITE_BARRIER", [wb_obj_expr; rhs])) TCVoid in
         let assign = mk_expr (TCEAssign (lhs_expr, rhs)) effective_lhs_tc in
         let result = mk_expr_pos (TCEComma [satb_log; barrier; assign]) effective_lhs_tc pos in
         (* Propagate pending_stmts from all sub-expressions *)
@@ -3141,7 +3151,7 @@ and convert_field_assign ctx e1 e2 pos =
         let rhs = mk_expr (TCELocal tmp_name) rhs.ctype in
         let seq_stmts = seq_stmts @ [tmp_var] in
         let satb_log = mk_expr (TCECall (TCTMacro "FIBRIX_SATB_LOG_DYNAMIC", [lhs_expr])) TCVoid in
-        let barrier = mk_expr (TCECall (TCTMacro "FIBRIX_WRITE_BARRIER_DYNAMIC", [obj_expr; rhs])) TCVoid in
+        let barrier = mk_expr (TCECall (TCTMacro "FIBRIX_WRITE_BARRIER_DYNAMIC", [wb_obj_expr; rhs])) TCVoid in
         let assign = mk_expr (TCEAssign (lhs_expr, rhs)) effective_lhs_tc in
         let result = mk_expr_pos (TCEComma [satb_log; barrier; assign]) effective_lhs_tc pos in
         { result with 
@@ -5847,8 +5857,14 @@ and convert_call ctx callee args result_tc pos =
              (TCRaw (Printf.sprintf "void*")) pos
           | _ ->
             (* For non-callback args, coerce FibString* to const char* for extern C calls.
-               C functions expect const char*, not FibString*. We use fib_string_data() to extract. *)
-            if arg_expr.ctype = TCFibString then
+               C functions expect const char*, not FibString*. We use fib_string_data() to extract.
+               Exception: if the native function name ends with "_safe", the function
+               accepts FibString* directly and handles extraction + strdup internally.
+               This prevents GC from relocating the string between fib_string_data()
+               and the function's consumption of the pointer. *)
+            let name_len = String.length native_name in
+            let is_safe = name_len >= 5 && String.sub native_name (name_len - 5) 5 = "_safe" in
+            if arg_expr.ctype = TCFibString && not is_safe then
               mk_expr_pos (TCECall (TCTFunc "fib_string_data", [arg_expr])) (TCConstPointer TCChar) pos
             else
               arg_expr

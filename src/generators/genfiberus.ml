@@ -261,10 +261,47 @@ let gen_class_impl ctx c =
 				true
 			| _ -> false
 		) c.cl_ordered_fields in
-		let has_mark_func = gc_fields <> [] in
+		(* Walk parent chain to find nearest ancestor that has its own GC fields.
+		 * Inherited GC fields must be walked by calling parent's markFunc on
+		 * &this->_parent (the embedded parent struct).  Without this, slots
+		 * holding GC pointers in inherited fields are NEVER marked → reaped
+		 * while reachable.  Empirical: testHttpGetBasic — sys.Http extends
+		 * HttpBase; HttpBase.onData closure reaped despite being held.
+		 * gdb-confirmed (closure header at body addr = 0x2c2c2c2c... ASCII reuse). *)
+		let rec nearest_marking_ancestor (parent_opt : (tclass * tparams) option) : tclass option =
+			match parent_opt with
+			| Some (parent, _) ->
+				(* Skip extern parents — their markFunc isn't emitted by us, would
+				 * cause a linker error.  Walk up to find a non-extern ancestor. *)
+				let is_extern = has_class_flag parent CExtern in
+				let parent_has_gc = (not is_extern) && List.exists (fun cf ->
+					match cf.cf_kind with
+					| Var _ when not (has_class_field_flag cf CfStatic) ->
+						let tc = tc_type_of cf.cf_type in
+						needs_gc_marking_tc tc
+					| Method MethDynamic when not (has_class_field_flag cf CfStatic) -> true
+					| _ -> false
+				) parent.cl_ordered_fields in
+				if parent_has_gc then Some parent
+				else nearest_marking_ancestor parent.cl_super
+			| None -> None
+		in
+		let parent_mark = nearest_marking_ancestor c.cl_super in
+		let has_mark_func = gc_fields <> [] || parent_mark <> None in
 		if has_mark_func then begin
+			let parent_call_stmts = match parent_mark with
+				| Some parent ->
+					let parent_name = flat_path parent.cl_path in
+					(* Forward declaration: parent's markFunc lives in another .c file.
+					 * markFunc emission is now non-static (fd_static=false below) so
+					 * cross-TU calls succeed. *)
+					[TCSRaw (Printf.sprintf "extern void %s_mark(FibObject*, MarkContext*);" parent_name);
+					 TCSRaw (Printf.sprintf "%s_mark((FibObject*)&this->_parent, ctx);" parent_name)]
+				| None -> []
+			in
 			let body =
 				[TCSRaw (Printf.sprintf "%s* this = (%s*)obj;" class_name class_name)]
+				@ parent_call_stmts
 				@ List.map (fun cf ->
 					TCSRaw (Printf.sprintf "gc_mark_object(ctx, this->%s);" (ident cf.cf_name))
 				) gc_fields
@@ -277,7 +314,11 @@ let gen_class_impl ctx c =
 					{ fa_name = "ctx"; fa_type = TCPointer (TCRaw "MarkContext") };
 				];
 				fd_body = body;
-				fd_static = true;
+				(* Non-static so subclasses in other TUs can call us via extern decl
+				 * (inheritance chain — see parent_call_stmts above).  The runtime
+				 * never references _mark by name from C code; only via FibClass's
+				 * markFunc field (function pointer assigned in the TCDClassMeta). *)
+				fd_static = false;
 				fd_inline = false;
 				fd_attrs = [];
 			})
@@ -1250,7 +1291,6 @@ let gen_header ctx com =
 	spr ctx "#include \"resource.h\"\n";
 	spr ctx "#include \"ssl.h\"\n";
 	spr ctx "#include \"thread.h\"\n";
-	spr ctx "#include \"sqlite_fib.h\"\n";
 	spr ctx "#include \"simdutf_c.h\"\n";
 	spr ctx "#include \"extern.h\"\n";
 	spr ctx "#include \"callback.h\"\n";
@@ -1877,16 +1917,24 @@ let gen_runtime_globals gc_roots =
 	Buffer.add_string buf "\t\t/* Fallback to thread-local stack when no fiber context */\n";
 	Buffer.add_string buf "\t\tlongjmp(*_fib_tls_exc_stack[--_fib_tls_exc_stack_top], 1);\n";
 	Buffer.add_string buf "\t} else {\n";
-	Buffer.add_string buf "\t\tfprintf(stderr, \"Uncaught exception (type=%d\", exc.type);\n";
-	Buffer.add_string buf "\t\tif (exc.type == FIB_TYPE_OBJECT) {\n";
+	(* Convert the exception to its string representation via the runtime
+	 * helper.  For haxe.Exception subclasses this dispatches to the
+	 * generated toString() method which yields the message; for raw
+	 * Int/Float/Bool/String it formats sensibly.  Falls back to the class
+	 * name for objects with no toString.  Matches the level of detail
+	 * hxcpp and other Haxe targets print for uncaught exceptions. *)
+	Buffer.add_string buf "\t\tfprintf(stderr, \"Uncaught exception: \");\n";
+	Buffer.add_string buf "\t\tFibString* _exc_msg = fib_dynamic_to_string(exc);\n";
+	Buffer.add_string buf "\t\tif (_exc_msg && _exc_msg->byte_length > 0) {\n";
+	Buffer.add_string buf "\t\t\tfwrite((const char*)(_exc_msg + 1), 1, _exc_msg->byte_length, stderr);\n";
+	Buffer.add_string buf "\t\t} else if (exc.type == FIB_TYPE_OBJECT) {\n";
 	Buffer.add_string buf "\t\t\tFibObject* obj = exc.data.objectVal;\n";
 	Buffer.add_string buf "\t\t\tif (obj && obj->clazz && obj->clazz->name)\n";
-	Buffer.add_string buf "\t\t\t\tfprintf(stderr, \", class=%s\", obj->clazz->name);\n";
-	Buffer.add_string buf "\t\t} else if (exc.type == FIB_TYPE_STRING) {\n";
-	Buffer.add_string buf "\t\t\tFibString* s = exc.data.stringVal;\n";
-	Buffer.add_string buf "\t\t\tif (s) fprintf(stderr, \", str=\\\"%.*s\\\"\", (int)(s->byte_length < 200 ? s->byte_length : 200), (const char*)(s + 1));\n";
+	Buffer.add_string buf "\t\t\t\tfprintf(stderr, \"%s\", obj->clazz->name);\n";
+	Buffer.add_string buf "\t\t} else {\n";
+	Buffer.add_string buf "\t\t\tfprintf(stderr, \"(type=%d)\", exc.type);\n";
 	Buffer.add_string buf "\t\t}\n";
-	Buffer.add_string buf "\t\tfprintf(stderr, \")\\n\");\n";
+	Buffer.add_string buf "\t\tfputc('\\n', stderr);\n";
 	Buffer.add_string buf "\t\texit(1);\n";
 	Buffer.add_string buf "\t}\n";
 	Buffer.add_string buf "}\n\n";

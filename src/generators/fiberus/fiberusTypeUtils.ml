@@ -239,11 +239,19 @@ let rec needs_gc_root = function
   | TCPointer inner -> needs_gc_root inner
   | _ -> false
 
-(* Check if type needs write barrier for GC - object pointers need barriers *)
+(* Check if type needs write barrier for GC - object pointers need barriers.
+ *
+ * TCFibDynamic is included: typedef anon fields (e.g. ConnectionStats =
+ * {cache:Int, ...}) generate FibDynamic struct fields in C.  Without WB
+ * here, `pc.lastStats = {cache:..}` writes a nursery anon ptr into a
+ * mature slot with no remset entry → minor GC reaps the still-referenced
+ * anon → fib_anon_destruct frees the malloc'd field chain → next access
+ * reads garbage (Database_statsSnapshot SIGSEGV class). *)
 let needs_write_barrier_tc = function
-  | TCFibString | TCFibArray _ | TCFibClass _ | TCFibClosure 
-  | TCFibObject | TCFibIntMap | TCFibStringMap 
+  | TCFibString | TCFibArray _ | TCFibClass _ | TCFibClosure
+  | TCFibObject | TCFibIntMap | TCFibStringMap
   | TCFibInt64Map | TCFibObjectMap | TCFibWeakMap | TCFibBytesData -> true
+  | TCFibDynamic -> true
   | TCPointer _ -> true
   | _ -> false
 
