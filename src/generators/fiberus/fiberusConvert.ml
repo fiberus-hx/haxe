@@ -7583,8 +7583,27 @@ let convert_constructor ctx (c : tclass) =
             let gc_param_args = List.filter (fun (v, _) ->
               needs_gc_root (tc_type_of v.v_type)
             ) filtered_args in
-            (* Allocate 'this' — mature or nursery depending on fiber capture analysis *)
-            let alloc_func = if escape_result.this_needs_mature then
+            (* Allocate 'this' — mature or nursery depending on fiber capture analysis.
+               Crash #7 fix: aggregate `this_needs_mature` across ALL methods of the
+               class, not just the constructor. Rationale: w10_Server's constructor
+               does not capture `this` into a spawned fiber, but its acceptLoop method
+               does. With the per-method flag, the constructor allocated `this` in
+               nursery; the captured nursery pointer then went stale after Main's
+               minor GC evacuated it, since per-thread evacuation never updates
+               Worker fibers' GCFrame slots holding the cross-thread pointer.
+               Promote the entire class to mature when ANY of its methods fiber-
+               captures `this`. Matches fiberus-gc-rework-4's effective behavior. *)
+            let class_this_needs_mature =
+              escape_result.this_needs_mature ||
+              List.exists (fun cf ->
+                match cf.cf_expr with
+                | Some { eexpr = TFunction tf; _ } ->
+                    let (_, this_mat) = analyze_fiber_captures tf in
+                    this_mat
+                | _ -> false
+              ) c.cl_ordered_fields
+            in
+            let alloc_func = if class_this_needs_mature then
               "gc_alloc_mature_object_with_class"
             else
               "gc_alloc_object_with_class"
