@@ -744,6 +744,41 @@ let extract_if_allocating_ctx (ctx : conv_ctx option) (e : tc_expr) : tc_expr * 
 let extract_if_allocating (e : tc_expr) : tc_expr * tc_stmt list * int =
   extract_if_allocating_ctx None e
 
+(* Force-extract a GC-pointer expression to a rooted temp/slot, unconditionally.
+ * Used by wrap_call_with_gc_extraction_ctx when a sibling arg is allocating —
+ * non-allocating GC-pointer siblings (e.g., field-access `_gc.this->name`)
+ * must ALSO be extracted, otherwise the C compiler at -O1+ can pre-load them
+ * into a register across the sibling's allocating call → register goes stale
+ * after GC moves the heap object → outer call uses stale pointer → SEGV.
+ *
+ * Mirrors extract_if_allocating_ctx's "else" branch but without the
+ * "needs_extraction" gate. Caller is responsible for checking that the arg's
+ * ctype actually needs GC rooting (needs_gc_root_tc). *)
+let extract_force_ctx (ctx : conv_ctx option) (e : tc_expr) : tc_expr * tc_stmt list * int =
+  let in_frame = match ctx with Some c -> c.in_gc_frame | None -> false in
+  let tmp_name = gen_gc_temp_name () in
+  let tmp_type = e.ctype in
+  let e_for_init = { e with pending_stmts = [] } in
+  if in_frame then begin
+    let c = match ctx with Some c -> c | None -> assert false in
+    gc_frame_add_slot c tmp_name tmp_type;
+    let var_decl = TCSVar {
+      vd_name = tmp_name; vd_type = tmp_type; vd_init = Some e_for_init;
+      vd_static = false; vd_const = false; vd_volatile = false;
+    } in
+    let frame_assign = TCSGCFrameAssign (c.gc_frame_name, tmp_name, mk_expr (TCELocal tmp_name) tmp_type) in
+    let tmp_ref = gc_frame_ref c tmp_name tmp_type in
+    (tmp_ref, e.pending_stmts @ [var_decl; frame_assign], 0)
+  end else begin
+    let var_decl = TCSVar {
+      vd_name = tmp_name; vd_type = tmp_type; vd_init = Some e_for_init;
+      vd_static = false; vd_const = false; vd_volatile = false;
+    } in
+    let gc_push = TCSGCPush (mk_expr (TCELocal tmp_name) tmp_type) in
+    let tmp_ref = mk_expr (TCELocal tmp_name) tmp_type in
+    (tmp_ref, e.pending_stmts @ [var_decl; gc_push], 1)
+  end
+
 (* Wrap an expression with GC-safe extraction of allocating sub-expressions.
  * This is used for binary operations like string concat where both operands
  * might be allocating expressions.
@@ -813,7 +848,12 @@ let wrap_with_gc_extraction_ctx (ctx : conv_ctx option) (make_final : tc_expr ->
          [result_var]
        in
        let pending = e1_pending @ e2_pending @ stmts1 @ stmts2 @ final_expr.pending_stmts @ frame_stmts in
-       mk_expr_lifted_gc (TCELocal result_name) result_type pending 0
+       (* Read from the frame slot so subsequent allocator calls see GC-updated value. *)
+       let result_cexpr =
+         if result_needs_gc then TCEDot (mk_expr (TCELocal c.gc_frame_name) TCVoid, result_name)
+         else TCELocal result_name
+       in
+       mk_expr_lifted_gc result_cexpr result_type pending 0
      end
    end else begin
       (* Legacy mode: push/pop *)
@@ -909,7 +949,12 @@ let wrap_call_with_gc_extraction_ctx (ctx : conv_ctx option) (make_call : tc_exp
            [result_var]
          in
          let pending = non_extracted_pending @ all_stmts @ final_expr.pending_stmts @ frame_stmts in
-         mk_expr_lifted_gc (TCELocal result_name) result_type pending 0
+         (* Read from the frame slot so subsequent allocator calls see GC-updated value. *)
+         let result_cexpr =
+           if result_needs_gc then TCEDot (mk_expr (TCELocal c.gc_frame_name) TCVoid, result_name)
+           else TCELocal result_name
+         in
+         mk_expr_lifted_gc result_cexpr result_type pending 0
        end
       end
     end else begin
@@ -1028,7 +1073,8 @@ let rec wrap_single_gc_extraction_ctx (ctx : conv_ctx option) (make_final : tc_e
          } in
          let result_frame_assign = TCSGCFrameAssign (c.gc_frame_name, result_name, mk_expr (TCELocal result_name) result_type) in
          let pending = e.pending_stmts @ [var_decl; frame_assign] @ final_expr.pending_stmts @ [result_var; result_frame_assign] in
-         mk_expr_lifted_gc (TCELocal result_name) result_type pending 0
+         (* Read from the frame slot so subsequent allocator calls see GC-updated value. *)
+         mk_expr_lifted_gc (TCEDot (mk_expr (TCELocal c.gc_frame_name) TCVoid, result_name)) result_type pending 0
        end
     end
   end else
@@ -3398,7 +3444,7 @@ and ensure_string _ctx _orig_expr c_expr =
       mk_expr (TCECall (TCTFunc "fib_string_from_float", [c_expr])) TCFibString
   | TCBool ->
       (* Bool to string: use ternary *)
-      mk_expr (TCETernary (c_expr, 
+      mk_expr (TCETernary (c_expr,
         mk_expr (TCEString "true") TCFibString,
         mk_expr (TCEString "false") TCFibString)) TCFibString
   | TCFibDynamic ->
@@ -5676,10 +5722,16 @@ and convert_call ctx callee args result_tc pos =
         | _ -> mk_expr (TCECall (TCTFunc "fib_dynamic_object", [mk_expr (TCECast (TCFibObject, arg)) TCFibObject])) TCFibDynamic
       in
       let boxed_args = List.map box_arg coerced_args in
-      let dyn_result = mk_expr_pos (TCEDynamicCall {
+      (* Phase 3 codegen fix (2026-05-18): wrap dynamic-call args via
+         wrap_call_with_gc_extraction_ctx so allocating sibling args get
+         hoisted to GCFrame slots BEFORE the dyn call. Strip pending first
+         to avoid duplication with the outer args_pending prepend below. *)
+      let make_dyncall args = mk_expr_pos (TCEDynamicCall {
         closure = closure_as_dyn;
-        args = boxed_args;
+        args = args;
       }) TCFibDynamic pos in
+      let stripped_args = List.map (fun a -> { a with pending_stmts = [] }) boxed_args in
+      let dyn_result = wrap_call_with_gc_extraction_ctx (Some ctx) make_dyncall stripped_args in
       (* Unbox result if needed *)
       let result = match result_tc with
         | TCFibDynamic -> dyn_result
@@ -5718,7 +5770,10 @@ and convert_call ctx callee args result_tc pos =
            | Type.TFun (_, ret) -> tc_type_of ret
            | _ -> result_tc
          in
-         let call = mk_expr_pos (TCECall (TCTMethod (class_name, method_name), coerced_args)) erased_ret_tc pos in
+         (* Phase 3 codegen fix: wrap plain-function call args. *)
+         let make_call args = mk_expr_pos (TCECall (TCTMethod (class_name, method_name), args)) erased_ret_tc pos in
+         let stripped_args = List.map (fun a -> { a with pending_stmts = [] }) coerced_args in
+         let call = wrap_call_with_gc_extraction_ctx (Some ctx) make_call stripped_args in
          let call = { call with pending_stmts = args_pending @ call.pending_stmts } in
          if erased_ret_tc <> result_tc then coerce_to_type call result_tc else call
         end else begin
@@ -5746,19 +5801,25 @@ and convert_call ctx callee args result_tc pos =
             let closure_expr = mk_expr (TCEStatic (class_name, ident cf.cf_name)) TCFibClosure in
             let boxed_closure = mk_expr (TCEBox (closure_expr, TCBoxClosure)) TCFibDynamic in
             let boxed_args = box_args_for_dynamic_call arg_exprs in
-            let dyn_call = mk_expr_pos (TCEDynamicCall { closure = boxed_closure; args = boxed_args }) TCFibDynamic pos in
+            (* Phase 3 codegen fix: wrap dynamic-dispatch args. *)
+            let make_dyncall args = mk_expr_pos (TCEDynamicCall { closure = boxed_closure; args = args }) TCFibDynamic pos in
+            let stripped_args = List.map (fun a -> { a with pending_stmts = [] }) boxed_args in
+            let dyn_call = wrap_call_with_gc_extraction_ctx (Some ctx) make_dyncall stripped_args in
             let call = { dyn_call with pending_stmts = args_pending @ dyn_call.pending_stmts } in
             unwrap_dynamic_result call result_tc
           end else begin
             let closure_expr = mk_expr (TCEStatic (class_name, ident cf.cf_name)) TCFibClosure in
             let arg_types = if param_types <> [] then param_types
                             else List.map (fun e -> e.ctype) coerced_args in
-            let call = mk_expr_pos (TCEClosureCall {
+            (* Phase 3 codegen fix: wrap closure-call args. *)
+            let make_call args = mk_expr_pos (TCEClosureCall {
               closure = closure_expr;
               arg_types = arg_types;
               ret_type = result_tc;
-              args = coerced_args;
+              args = args;
             }) result_tc pos in
+            let stripped_args = List.map (fun a -> { a with pending_stmts = [] }) coerced_args in
+            let call = wrap_call_with_gc_extraction_ctx (Some ctx) make_call stripped_args in
             { call with pending_stmts = args_pending @ call.pending_stmts }
           end
         end
@@ -5772,7 +5833,10 @@ and convert_call ctx callee args result_tc pos =
        let args_pending = collect_pending arg_exprs in
        let boxed_args = box_args_for_dynamic_call arg_exprs in
        let dyn_var = mk_expr (TCEStatic (class_name, ident cf.cf_name)) TCFibDynamic in
-       let dyn_call = mk_expr_pos (TCEDynamicCall { closure = dyn_var; args = boxed_args }) TCFibDynamic pos in
+       (* Phase 3 codegen fix: wrap FStatic-dynamic-call args. *)
+       let make_dyncall args = mk_expr_pos (TCEDynamicCall { closure = dyn_var; args = args }) TCFibDynamic pos in
+       let stripped_args = List.map (fun a -> { a with pending_stmts = [] }) boxed_args in
+       let dyn_call = wrap_call_with_gc_extraction_ctx (Some ctx) make_dyncall stripped_args in
        let call = { dyn_call with pending_stmts = args_pending @ dyn_call.pending_stmts } in
        if result_tc <> TCFibDynamic then coerce_to_type call result_tc else call
 
@@ -5981,7 +6045,10 @@ and convert_call ctx callee args result_tc pos =
       let args_pending = collect_pending coerced_args in
       (* Cast this to parent type for the direct call *)
       let parent_this = mk_expr (TCECast (TCFibClass parent_name, obj_expr)) (TCFibClass parent_name) in
-      let call = mk_expr_pos (TCECall (TCTMethod (parent_name, method_name), parent_this :: coerced_args)) result_tc pos in
+      (* Phase 3 codegen fix: wrap parent-method-call args. *)
+      let make_call args = mk_expr_pos (TCECall (TCTMethod (parent_name, method_name), args)) result_tc pos in
+      let stripped_args = List.map (fun a -> { a with pending_stmts = [] }) (parent_this :: coerced_args) in
+      let call = wrap_call_with_gc_extraction_ctx (Some ctx) make_call stripped_args in
       { call with pending_stmts = args_pending @ call.pending_stmts }
 
   (* Dynamic method call - MethDynamic fields are stored as void* holding FibClosure*.
@@ -6003,7 +6070,10 @@ and convert_call ctx callee args result_tc pos =
             let closure_as_dyn = mk_expr_inherit
               (TCECall (TCTFunc "fib_field_get", [dyn_obj; field_name_str]))
               TCFibDynamic [dyn_obj] in
-            let dyn_call = mk_expr_pos (TCEDynamicCall { closure = closure_as_dyn; args = boxed_args }) TCFibDynamic pos in
+            (* Phase 3 codegen fix: wrap dyn-call args. *)
+            let make_dyncall args = mk_expr_pos (TCEDynamicCall { closure = closure_as_dyn; args = args }) TCFibDynamic pos in
+            let stripped_args = List.map (fun a -> { a with pending_stmts = [] }) boxed_args in
+            let dyn_call = wrap_call_with_gc_extraction_ctx (Some ctx) make_dyncall stripped_args in
             unwrap_dynamic_result dyn_call result_tc
           ) obj_expr
         end else begin
@@ -6020,7 +6090,10 @@ and convert_call ctx callee args result_tc pos =
             let closure_as_dyn = mk_expr (TCECall (TCTFunc "fib_dynamic_object", [
               mk_expr (TCECast (TCFibObject, field_access)) TCFibObject
             ])) TCFibDynamic in
-            let dyn_call = mk_expr_pos (TCEDynamicCall { closure = closure_as_dyn; args = boxed_args }) TCFibDynamic pos in
+            (* Phase 3 codegen fix: wrap dyn-call args. *)
+            let make_dyncall args = mk_expr_pos (TCEDynamicCall { closure = closure_as_dyn; args = args }) TCFibDynamic pos in
+            let stripped_args = List.map (fun a -> { a with pending_stmts = [] }) boxed_args in
+            let dyn_call = wrap_call_with_gc_extraction_ctx (Some ctx) make_dyncall stripped_args in
             unwrap_dynamic_result dyn_call result_tc
           ) obj_expr
         end
@@ -6100,7 +6173,10 @@ and convert_call ctx callee args result_tc pos =
           let boxed_args = box_args_for_dynamic_call arg_exprs in
           let dyn_obj = coerce_to_type safe_obj TCFibDynamic in
           let closure_as_dyn = mk_expr_inherit (TCECall (TCTFunc "fib_field_get", [dyn_obj; field_name])) TCFibDynamic [dyn_obj] in
-          let dyn_call = mk_expr_pos (TCEDynamicCall { closure = closure_as_dyn; args = boxed_args }) TCFibDynamic pos in
+          (* Phase 3 codegen fix: wrap missing-optional dyn-call args. *)
+          let make_dyncall args = mk_expr_pos (TCEDynamicCall { closure = closure_as_dyn; args = args }) TCFibDynamic pos in
+          let stripped_args = List.map (fun a -> { a with pending_stmts = [] }) boxed_args in
+          let dyn_call = wrap_call_with_gc_extraction_ctx (Some ctx) make_dyncall stripped_args in
           unwrap_dynamic_result dyn_call result_tc
         end else
         (* Check if this needs vtable dispatch *)
@@ -6144,6 +6220,18 @@ and convert_call ctx callee args result_tc pos =
           in
           coerce_pairs coerced_args erased_arg_tc_types
         in
+        (* Phase D codegen fix (2026-05-18): wrap method-call construction with
+           wrap_call_with_gc_extraction_ctx so allocating sibling args get
+           hoisted to GCFrame slots BEFORE the outer call. Without this, at
+           -O1+ gcc pre-loads sibling args into registers across the inner
+           allocating call, GC moves the heap objects, and the outer call
+           uses stale register-arg pointers → SEGV. Was previously applied
+           only to indexOf/lastIndexOf/split (lines 4595-4613).
+
+           Pending-stmts are stripped from args before wrap_call because the
+           outer code at the end of this function prepends args_pending once;
+           wrap_call would otherwise duplicate them. *)
+        let strip_pending e = { e with pending_stmts = [] } in
         match ctx.vtable_ctx with
         | Some vtctx ->
             if is_interface_call then begin
@@ -6151,15 +6239,17 @@ and convert_call ctx callee args result_tc pos =
               match FiberusVtable.get_interface_slot vtctx c cf with
               | Some slot ->
                   (* Interface calls use FibObject as this type since we don't know concrete class *)
-                   let vtcall = mk_expr_pos (TCEVtableCall {
+                  let make_vtcall args = mk_expr_pos (TCEVtableCall {
                     obj = safe_obj;
                     slot = slot;
                     this_type = TCFibObject;
                     ret_type = erased_ret_tc;
                     cast_arg_types = erased_arg_tc_types;
-                    args = vtable_args;
+                    args = args;
                     is_interface = true;
                   }) erased_ret_tc pos in
+                  let stripped_args = List.map strip_pending vtable_args in
+                  let vtcall = wrap_call_with_gc_extraction_ctx (Some ctx) make_vtcall stripped_args in
                   if erased_ret_tc <> result_tc then
                     coerce_to_type vtcall result_tc
                   else vtcall
@@ -6169,28 +6259,34 @@ and convert_call ctx callee args result_tc pos =
               match FiberusVtable.get_vtable_slot vtctx c cf with
               | Some slot_info ->
                   (* Virtual dispatch through vtable *)
-                  let vtcall = mk_expr_pos (TCEVtableCall {
+                  let make_vtcall args = mk_expr_pos (TCEVtableCall {
                     obj = safe_obj;
                     slot = slot_info.FiberusVtable.slot_index;
                     this_type = TCFibClass class_name;
                     ret_type = erased_ret_tc;
                     cast_arg_types = erased_arg_tc_types;
-                    args = vtable_args;
+                    args = args;
                     is_interface = false;
                   }) erased_ret_tc pos in
+                  let stripped_args = List.map strip_pending vtable_args in
+                  let vtcall = wrap_call_with_gc_extraction_ctx (Some ctx) make_vtcall stripped_args in
                   if erased_ret_tc <> result_tc then
                     coerce_to_type vtcall result_tc
                   else vtcall
               | None ->
                   (* Direct call - use cast_obj for correct pointer type *)
-                  let call = mk_expr_pos (TCECall (TCTMethod (class_name, method_name), cast_obj :: coerced_args)) erased_ret_tc pos in
+                  let make_call args = mk_expr_pos (TCECall (TCTMethod (class_name, method_name), args)) erased_ret_tc pos in
+                  let stripped_args = List.map strip_pending (cast_obj :: coerced_args) in
+                  let call = wrap_call_with_gc_extraction_ctx (Some ctx) make_call stripped_args in
                   if erased_ret_tc <> result_tc then
                     coerce_to_type call result_tc
                   else call
             end
         | None ->
             (* No vtable context - direct call, use cast_obj for correct pointer type *)
-            let call = mk_expr_pos (TCECall (TCTMethod (class_name, method_name), cast_obj :: coerced_args)) erased_ret_tc pos in
+            let make_call args = mk_expr_pos (TCECall (TCTMethod (class_name, method_name), args)) erased_ret_tc pos in
+            let stripped_args = List.map strip_pending (cast_obj :: coerced_args) in
+            let call = wrap_call_with_gc_extraction_ctx (Some ctx) make_call stripped_args in
             if erased_ret_tc <> result_tc then
               coerce_to_type call result_tc
             else call
@@ -6253,7 +6349,10 @@ and convert_call ctx callee args result_tc pos =
         let dyn_obj = coerce_to_type safe_obj TCFibDynamic in
         (* Get closure from dynamic field, then call it *)
         let closure = mk_expr_inherit (TCECall (TCTFunc "fib_dynamic_get_field", [dyn_obj; field_name])) TCFibClosure [dyn_obj] in
-        let dyn_call = mk_expr_pos (TCEDynamicCall { closure; args = boxed_args }) TCFibDynamic pos in
+        (* Phase 3 codegen fix: wrap dyn-field-call args. *)
+        let make_dyncall args = mk_expr_pos (TCEDynamicCall { closure; args = args }) TCFibDynamic pos in
+        let stripped_args = List.map (fun a -> { a with pending_stmts = [] }) boxed_args in
+        let dyn_call = wrap_call_with_gc_extraction_ctx (Some ctx) make_dyncall stripped_args in
         unwrap_dynamic_result dyn_call result_tc
       ) obj_expr in
       { call_result with pending_stmts = args_pending @ call_result.pending_stmts })
@@ -6268,11 +6367,14 @@ and convert_call ctx callee args result_tc pos =
         (* Box object to FibDynamic if needed *)
         let dyn_obj = coerce_to_type safe_obj TCFibDynamic in
         let closure = mk_expr_inherit (TCECall (TCTFunc "fib_dynamic_get_field", [dyn_obj; field_name])) TCFibClosure [dyn_obj] in
-        let dyn_call = mk_expr_pos (TCEDynamicCall { closure; args = boxed_args }) TCFibDynamic pos in
+        (* Phase 3 codegen fix: wrap FDynamic-field dyn-call args. *)
+        let make_dyncall args = mk_expr_pos (TCEDynamicCall { closure; args = args }) TCFibDynamic pos in
+        let stripped_args = List.map (fun a -> { a with pending_stmts = [] }) boxed_args in
+        let dyn_call = wrap_call_with_gc_extraction_ctx (Some ctx) make_dyncall stripped_args in
         unwrap_dynamic_result dyn_call result_tc
       ) obj_expr in
       { call_result with pending_stmts = args_pending @ call_result.pending_stmts }
-  
+
   (* Super constructor call: super(args) -> ParentClass_init(this, args) *)
   | TConst TSuper ->
       (match ctx.current_class with
@@ -6372,7 +6474,10 @@ and convert_call ctx callee args result_tc pos =
           if needs_dynamic_dispatch then begin
             let boxed_closure = mk_expr (TCEBox (callee_expr, TCBoxClosure)) TCFibDynamic in
             let boxed_args = box_args_for_dynamic_call arg_exprs in
-            let dyn_call = mk_expr_pos (TCEDynamicCall { closure = boxed_closure; args = boxed_args }) TCFibDynamic pos in
+            (* Phase 3 codegen fix: wrap callable dyn-call args. *)
+            let make_dyncall args = mk_expr_pos (TCEDynamicCall { closure = boxed_closure; args = args }) TCFibDynamic pos in
+            let stripped_args = List.map (fun a -> { a with pending_stmts = [] }) boxed_args in
+            let dyn_call = wrap_call_with_gc_extraction_ctx (Some ctx) make_dyncall stripped_args in
             unwrap_dynamic_result dyn_call result_tc
           end else begin
             (* Safe to use typed call: all params are primitives or FibDynamic,
@@ -6381,17 +6486,23 @@ and convert_call ctx callee args result_tc pos =
             let coerced_args = coerce_args arg_exprs formal_param_types in
             let arg_types = if formal_param_types <> [] then formal_param_types
                             else List.map (fun e -> e.ctype) coerced_args in
-            mk_expr_pos (TCEClosureCall {
+            (* Phase 3 codegen fix: wrap callable closure-call args. *)
+            let make_call args = mk_expr_pos (TCEClosureCall {
               closure = callee_expr;
               arg_types = arg_types;
               ret_type = result_tc;
-              args = coerced_args;
-            }) result_tc pos
+              args = args;
+            }) result_tc pos in
+            let stripped_args = List.map (fun a -> { a with pending_stmts = [] }) coerced_args in
+            wrap_call_with_gc_extraction_ctx (Some ctx) make_call stripped_args
           end
       | _ ->
           (* Unknown callable - use dynamic call, boxing args to FibDynamic *)
           let boxed_args = box_args_for_dynamic_call arg_exprs in
-          let dyn_call = mk_expr_pos (TCEDynamicCall { closure = callee_expr; args = boxed_args }) TCFibDynamic pos in
+          (* Phase 3 codegen fix: wrap unknown-callable dyn-call args. *)
+          let make_dyncall args = mk_expr_pos (TCEDynamicCall { closure = callee_expr; args = args }) TCFibDynamic pos in
+          let stripped_args = List.map (fun a -> { a with pending_stmts = [] }) boxed_args in
+          let dyn_call = wrap_call_with_gc_extraction_ctx (Some ctx) make_dyncall stripped_args in
           unwrap_dynamic_result dyn_call result_tc) in
       { call with pending_stmts = callee_expr.pending_stmts @ args_pending @ call.pending_stmts }
 

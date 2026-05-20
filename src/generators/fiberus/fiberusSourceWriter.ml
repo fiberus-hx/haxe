@@ -265,7 +265,24 @@ and write_expr_kind (w : writer) (ek : tc_expr_kind) (t : tc_type) : unit =
       write w "(";
       List.iteri (fun i arg ->
         if i > 0 then write w ", ";
-        write_expr w arg
+        (* Load-barrier wrap heap-object-pointer args so callees see the
+           canonical post-evacuation address even if the caller's GCFrame
+           slot still holds a pre-evac (forwarded) value. Mirrors the
+           receiver wrap in TCEVtableCall. Safe on NULL + idempotent. *)
+        let needs_wrap = match arg.ctype with
+          | TCFibString | TCFibClosure | TCFibObject | TCFiber | TCFibClass _
+          | TCFibArray _ | TCFibIntMap | TCFibStringMap | TCFibInt64Map
+          | TCFibObjectMap | TCFibWeakMap | TCFibBytesData -> true
+          | _ -> false
+        in
+        if needs_wrap then begin
+          write w "((";
+          write_type w arg.ctype;
+          write w ")fib_follow_forward((void*)(";
+          write_expr w arg;
+          write w ")))"
+        end else
+          write_expr w arg
       ) args;
       write w ")"
   | TCEVtableCall { obj; slot; this_type; ret_type; cast_arg_types; args; is_interface } ->
@@ -278,23 +295,26 @@ and write_expr_kind (w : writer) (ek : tc_expr_kind) (t : tc_type) : unit =
         write_type w cat
       ) cast_arg_types;
       (* Interface calls use ivtable (FibDynamic-returning wrappers) when available,
-         falling back to vtable for runtime classes that already return FibDynamic. *)
+         falling back to vtable for runtime classes that already return FibDynamic.
+         Receiver reads go through fib_follow_forward (load barrier) so the vtable
+         dispatch always lands on the canonical mature copy, even if the local
+         slot still holds a stale pre-evacuation address. *)
       if is_interface then begin
-        write w "))({ void** _ivt = ((FibObject*)(";
+        write w "))({ void** _ivt = ((FibObject*)fib_follow_forward((void*)(";
         write_expr w obj;
-        writef w "))->clazz->ivtable; _ivt ? _ivt[%d] : ((FibObject*)(" slot;
+        writef w ")))->clazz->ivtable; _ivt ? _ivt[%d] : ((FibObject*)fib_follow_forward((void*)(" slot;
         write_expr w obj;
-        writef w "))->clazz->vtable[%d]; }))(" slot
+        writef w ")))->clazz->vtable[%d]; }))(" slot
       end else begin
-        write w "))((FibObject*)(";
+        write w "))((FibObject*)fib_follow_forward((void*)(";
         write_expr w obj;
-        writef w "))->clazz->vtable[%d])(" slot
+        writef w ")))->clazz->vtable[%d])(" slot
       end;
       write w "((";
       write_type w this_type;
-      write w ")";
+      write w ")fib_follow_forward((void*)(";
       write_expr w obj;
-      write w ")";
+      write w ")))";
       List.iter (fun arg ->
         write w ", ";
         write_expr w arg
