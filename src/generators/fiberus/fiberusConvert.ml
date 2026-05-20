@@ -2076,7 +2076,9 @@ and convert_binop_expr ctx op e1 e2 result_tc pos =
            * Previous approach tried to inline field assignments from constructor into the
            * compound literal, but that misses any constructor logic beyond simple field
            * assignments (e.g. StringBuf's this.b = fib_strbuf_new()). *)
-          let compound_lit = Printf.sprintf "_stack_%s = (%s){ ._obj.clazz = &%s_class }"
+          (* Reassignment must address .body field of the wrapper struct
+           * (see struct_decl emission above for the wrapper layout). *)
+          let compound_lit = Printf.sprintf "_stack_%s.body = (%s){ ._obj.clazz = &%s_class }"
             name class_name class_name in
           (* Build init call with constructor arguments, matching convert_tvar_stmt logic *)
           let init_args, args_pending = if List.length args > 0 then begin
@@ -6571,11 +6573,20 @@ and convert_tvar_stmt (ctx : conv_ctx) (v : tvar) (init_opt : texpr option) : tc
       (* Stack allocation path: declare struct on stack, pointer alias, init call, per-field GC pushes *)
       let c = Hashtbl.find ctx.stack_alloc_vars v.v_id in
       let class_name = flat_path c.cl_path in
-      (* 1. Declare the struct on the stack with class pointer *)
-      let struct_decl = TCSRaw (Printf.sprintf "%s _stack_%s = { ._obj.clazz = &%s_class };" class_name name class_name) in
-      (* 2. Declare the pointer variable pointing to the stack struct *)
+      (* 1. Declare the struct on the stack WITH a known-zero 8-byte header
+       *    preamble. fib_follow_forward reads *(obj-4) as a Fibrix header;
+       *    on a bare stack-alloc'd object that read is UB (random stack
+       *    bytes, ~50%/call probability of FORWARDED bit set → garbage
+       *    fwd-ptr → crash). With the preamble, body-4 reads a zero word
+       *    (FORWARDED unset) and the barrier returns obj unchanged. Mirrors
+       *    Microsoft's OpenJDK stack-allocation JEP (2024). *)
+      let struct_decl = TCSRaw (Printf.sprintf
+        "struct { unsigned int _stack_hdr[2]; %s body; } _stack_%s = { { 0u, 0u }, { ._obj.clazz = &%s_class } };"
+        class_name name class_name) in
+      (* 2. Declare the pointer variable pointing to the .body inside the
+       *    wrapper struct. *)
       let ptr_decl = TCSVar { vd_name = name; vd_type = TCFibClass class_name;
-                              vd_init = Some (mk_expr (TCERaw (Printf.sprintf "&_stack_%s" name)) (TCFibClass class_name));
+                              vd_init = Some (mk_expr (TCERaw (Printf.sprintf "&_stack_%s.body" name)) (TCFibClass class_name));
                               vd_static = false; vd_const = false; vd_volatile = false } in
       (* 3. Build init call with constructor arguments *)
       let init_args, args_pending = match init_opt with
