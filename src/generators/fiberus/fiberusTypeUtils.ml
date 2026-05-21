@@ -230,6 +230,17 @@ let is_enum_struct = function
   | TCFibEnum _ -> true
   | _ -> false
 
+(* Map iterator types are TCRaw-wrapped heap objects with a FibClass header.
+ * They hold a strong reference to their backing map and MUST be GC-rooted
+ * when bound to a local that crosses a yield point (Haxe's `for (k in m.keys())`
+ * desugars to `var __iter = m.keys(); while (__iter.hasNext()) { ... }`). *)
+let is_map_iterator_type = function
+  | TCRaw "FibIntMapKeyIterator*" | TCRaw "FibIntMapValueIterator*"
+  | TCRaw "FibStringMapKeyIterator*" | TCRaw "FibStringMapValueIterator*"
+  | TCRaw "FibInt64MapKeyIterator*" | TCRaw "FibInt64MapValueIterator*"
+  | TCRaw "FibObjectMapKeyIterator*" | TCRaw "FibObjectMapValueIterator*" -> true
+  | _ -> false
+
 (* Check if type needs GC root registration *)
 let rec needs_gc_root = function
   | TCFibString | TCFibClosure | TCFibObject | TCFiber | TCFibClass _
@@ -237,6 +248,7 @@ let rec needs_gc_root = function
   | TCFibIntMap | TCFibStringMap | TCFibInt64Map | TCFibObjectMap
   | TCFibWeakMap | TCFibBytesData -> true
   | TCPointer inner -> needs_gc_root inner
+  | tc when is_map_iterator_type tc -> true
   | _ -> false
 
 (* Check if type needs write barrier for GC - object pointers need barriers.
@@ -362,13 +374,6 @@ let array_kind_elem_tc = function
  * ============================================================================ *)
 
 (* Get box kind for a C-AST type *)
-let is_map_iterator_type = function
-  | TCRaw "FibIntMapKeyIterator*" | TCRaw "FibIntMapValueIterator*"
-  | TCRaw "FibStringMapKeyIterator*" | TCRaw "FibStringMapValueIterator*"
-  | TCRaw "FibInt64MapKeyIterator*" | TCRaw "FibInt64MapValueIterator*"
-  | TCRaw "FibObjectMapKeyIterator*" | TCRaw "FibObjectMapValueIterator*" -> true
-  | _ -> false
-
 let box_kind_of_type = function
   | TCInt32 -> TCBoxInt
   | TCInt64 -> TCBoxInt64
