@@ -139,4 +139,29 @@ extern class Fiber {
 	 * @return Number of fibers actually spawned (may be less on OOM)
 	 */
 	public static function spawnMany(count:Int, body:(index:Int, args:Dynamic) -> Void, args:Dynamic):Int;
+
+	/**
+	 * Pin the current fiber to its current carrier (OS thread). Until
+	 * `unpin()` is called, the work-stealing scheduler MUST NOT migrate
+	 * this fiber to another carrier — it stays on the carrier where
+	 * this call ran.
+	 *
+	 * Use case: protect a critical section that holds C-library state
+	 * with thread-bound semantics (e.g. SQLite under SQLITE_THREADSAFE=2,
+	 * OpenSSL contexts, perf event fds) from fiber migration across a
+	 * yield (io_uring suspend, Counter.wait, etc.).
+	 *
+	 * Idempotent — safe to call when already pinned.
+	 * In single-thread mode this is a no-op.
+	 *
+	 * @return 0 on success, -1 if there is no current fiber
+	 */
+	public static function pinToCurrentCarrier():Int;
+
+	/**
+	 * Release the current fiber's carrier pin. After this call the
+	 * fiber is once again work-stealable and may resume on any carrier.
+	 * Safe to call when already unpinned (no-op).
+	 */
+	public static function unpin():Void;
 }
