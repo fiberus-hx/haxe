@@ -920,7 +920,7 @@ let wrap_call_with_gc_extraction_ctx (ctx : conv_ctx option) (make_call : tc_exp
      if all_stmts = [] then begin
        let args_clean = List.map (fun a -> { a with pending_stmts = [] }) args in
        let final = make_call args_clean in
-       { final with 
+       { final with
          pending_stmts = collect_pending args @ final.pending_stmts }
      end else begin
        let final_expr = make_call args' in
@@ -3178,9 +3178,14 @@ and convert_field_assign ctx e1 e2 pos =
             rhs, seq_stmts
         in
         let satb_log = mk_expr (TCECall (TCTMacro "FIBRIX_SATB_LOG", [lhs_expr])) TCVoid in
+        (* Task #95 H-K: Dijkstra insertion barrier — also SATB-log the NEW value.
+           Without this, a black mutator storing a white pointer during concurrent
+           mark loses the new ref (walker won't revisit). Crashes as stale ptr fed
+           into fib_follow_forward → SIGSEGV on unmapped page. *)
+        let satb_log_new = mk_expr (TCECall (TCTMacro "FIBRIX_SATB_LOG", [rhs])) TCVoid in
         let barrier = mk_expr (TCECall (TCTMacro "FIBRIX_WRITE_BARRIER", [wb_obj_expr; rhs])) TCVoid in
         let assign = mk_expr (TCEAssign (lhs_expr, rhs)) effective_lhs_tc in
-        let result = mk_expr_pos (TCEComma [satb_log; barrier; assign]) effective_lhs_tc pos in
+        let result = mk_expr_pos (TCEComma [satb_log; satb_log_new; barrier; assign]) effective_lhs_tc pos in
         (* Propagate pending_stmts from all sub-expressions *)
         { result with 
           pending_stmts = obj_expr.pending_stmts @ lhs_expr.pending_stmts @ rhs.pending_stmts @ seq_stmts @ result.pending_stmts;
@@ -3199,9 +3204,11 @@ and convert_field_assign ctx e1 e2 pos =
         let rhs = mk_expr (TCELocal tmp_name) rhs.ctype in
         let seq_stmts = seq_stmts @ [tmp_var] in
         let satb_log = mk_expr (TCECall (TCTMacro "FIBRIX_SATB_LOG_DYNAMIC", [lhs_expr])) TCVoid in
+        (* Task #95 H-K: Dijkstra insertion barrier — also SATB-log the NEW value. *)
+        let satb_log_new = mk_expr (TCECall (TCTMacro "FIBRIX_SATB_LOG_DYNAMIC", [rhs])) TCVoid in
         let barrier = mk_expr (TCECall (TCTMacro "FIBRIX_WRITE_BARRIER_DYNAMIC", [wb_obj_expr; rhs])) TCVoid in
         let assign = mk_expr (TCEAssign (lhs_expr, rhs)) effective_lhs_tc in
-        let result = mk_expr_pos (TCEComma [satb_log; barrier; assign]) effective_lhs_tc pos in
+        let result = mk_expr_pos (TCEComma [satb_log; satb_log_new; barrier; assign]) effective_lhs_tc pos in
         { result with 
           pending_stmts = obj_expr.pending_stmts @ lhs_expr.pending_stmts @ rhs.pending_stmts @ seq_stmts @ result.pending_stmts;
           gc_roots = obj_expr.gc_roots + lhs_expr.gc_roots + rhs.gc_roots }

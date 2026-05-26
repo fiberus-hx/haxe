@@ -286,6 +286,23 @@ and write_expr_kind (w : writer) (ek : tc_expr_kind) (t : tc_type) : unit =
       ) args;
       write w ")"
   | TCEVtableCall { obj; slot; this_type; ret_type; cast_arg_types; args; is_interface } ->
+      (* Task #95 H-J: load-barrier wrap heap-object-pointer return values.
+         Critical for vtable methods that yield internally; caller's C-local
+         would otherwise hold pre-evacuation address. Bisect 2026-05-26
+         confirmed: H-J is NET BENEFICIAL — without it the same stale-ptr
+         class manifests as server-hang (silent corruption) instead of
+         SIGSEGV. Keep H-J; fix producer side separately. *)
+      let needs_ret_wrap = match ret_type with
+        | TCFibString | TCFibClosure | TCFibObject | TCFiber | TCFibClass _
+        | TCFibArray _ | TCFibIntMap | TCFibStringMap | TCFibInt64Map
+        | TCFibObjectMap | TCFibWeakMap | TCFibBytesData -> true
+        | _ -> false
+      in
+      if needs_ret_wrap then begin
+        write w "((";
+        write_type w ret_type;
+        write w ")fib_follow_forward((void*)("
+      end;
       write w "((";
       write_type w ret_type;
       write w " (*)(";
@@ -319,7 +336,8 @@ and write_expr_kind (w : writer) (ek : tc_expr_kind) (t : tc_type) : unit =
         write w ", ";
         write_expr w arg
       ) args;
-      write w ")"
+      write w ")";
+      if needs_ret_wrap then write w ")))"
   | TCEClosureCall { closure; arg_types; ret_type; args } ->
       let use_dynamic = ret_type = TCFibDynamic in
       let call_arg_types =
@@ -346,6 +364,20 @@ and write_expr_kind (w : writer) (ek : tc_expr_kind) (t : tc_type) : unit =
         | TCELocal _ | TCEStatic _ | TCEThis -> true
         | _ -> false
       in
+      (* Task #95 H-J: load-barrier wrap heap-object-pointer return values
+         for closures returning a FibArray/FibString/etc. (re-applied after
+         bisect confirmed H-J is net beneficial). *)
+      let needs_ret_wrap = match ret_type with
+        | TCFibString | TCFibClosure | TCFibObject | TCFiber | TCFibClass _
+        | TCFibArray _ | TCFibIntMap | TCFibStringMap | TCFibInt64Map
+        | TCFibObjectMap | TCFibWeakMap | TCFibBytesData -> true
+        | _ -> false
+      in
+      if needs_ret_wrap then begin
+        write w "((";
+        write_type w ret_type;
+        write w ")fib_follow_forward((void*)("
+      end;
       if is_simple then begin
         (* Simple case: emit the closure expression twice (no side effects).
            Add null check to avoid SIGSEGV on null function calls. *)
@@ -371,7 +403,8 @@ and write_expr_kind (w : writer) (ek : tc_expr_kind) (t : tc_type) : unit =
           write_arg arg arg_type
         ) args arg_types;
         write w ")); })"
-      end
+      end;
+      if needs_ret_wrap then write w ")))"
   | TCEDynamicCall { closure; args } ->
       (* Use helper functions instead of GCC statement expressions *)
       let n = List.length args in
