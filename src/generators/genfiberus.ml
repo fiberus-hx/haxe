@@ -174,7 +174,13 @@ let needs_gc_marking_tc = function
 	| TCFibObject | TCFibIntMap | TCFibStringMap 
 	| TCFibInt64Map | TCFibObjectMap | TCFibBytesData -> true
 	| TCPointer _ -> true
-	(* Note: FibDynamic is NOT a pointer (struct), so excluded *)
+	(* FibDynamic is a by-value struct (not a pointer), but it embeds a tagged GC
+	 * pointer that MUST be marked — via gc_mark_dynamic(ctx, &field), not
+	 * gc_mark_object. Omitting it left young objects stored in mature FibDynamic
+	 * fields (e.g. PooledConnection.lastStats) unmarked by the class markFunc, so
+	 * the minor-GC remembered-set rescan never evacuated them → reaped while still
+	 * referenced → UAF (tecdoc statsSnapshot crash, 2026-05-27). *)
+	| TCFibDynamic -> true
 	| _ -> false
 
 (* ===========================================================================
@@ -303,7 +309,14 @@ let gen_class_impl ctx c =
 				[TCSRaw (Printf.sprintf "%s* this = (%s*)obj;" class_name class_name)]
 				@ parent_call_stmts
 				@ List.map (fun cf ->
-					TCSRaw (Printf.sprintf "gc_mark_object(ctx, this->%s);" (ident cf.cf_name))
+					(* FibDynamic fields are by-value structs holding a tagged GC ptr:
+					 * mark by reference via gc_mark_dynamic. Pointer fields (and
+					 * MethDynamic void* closures) pass the pointer to gc_mark_object. *)
+					(match tc_type_of cf.cf_type with
+					 | TCFibDynamic ->
+						TCSRaw (Printf.sprintf "gc_mark_dynamic(ctx, &this->%s);" (ident cf.cf_name))
+					 | _ ->
+						TCSRaw (Printf.sprintf "gc_mark_object(ctx, this->%s);" (ident cf.cf_name)))
 				) gc_fields
 			in
 			add (TCDFunc {
@@ -1966,6 +1979,10 @@ let generate com =
 		else if tracy_enabled then 1  (* Enable stack frames for Tracy zones *)
 		else 0
 	in
+	(* Liveness-at-safepoint GC rooting (plan: serialized-strolling-truffle.md).
+	   Set once here at the real codegen entry — FiberusContext.create is unused
+	   by this generator, so the flag must live where `com` actually flows. *)
+	FiberusGcRoot.enabled := Gctx.raw_defined com "FIBERUS_GCROOT_V2";
 	let ctx = {
 		com = com;
 		buf = Buffer.create 16000;

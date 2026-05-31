@@ -29,7 +29,7 @@ type ctx = {
   
   (* Debug level: 0=none, 1=trace, 2=line *)
   debug_level: int;
-  
+
   (* Class management *)
   mutable class_id_counter: int;
   class_ids: (path, int) Hashtbl.t;

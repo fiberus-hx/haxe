@@ -609,7 +609,7 @@ let rec is_allocating_expr (e : tc_expr) : bool =
   | TCEDot (sub, _) | TCEArrow (sub, _) -> is_allocating_expr sub
   | TCEArrayGet { arr; idx; _ } -> is_allocating_expr arr || is_allocating_expr idx
   | TCECast (_, sub) | TCEUnbox (sub, _) -> is_allocating_expr sub
-  
+
   | _ -> false
 
 (* Check if an expression yields a GC pointer from a "volatile" source that
@@ -904,6 +904,30 @@ let wrap_with_gc_extraction (make_final : tc_expr -> tc_expr -> tc_expr) (e1 : t
 let wrap_call_with_gc_extraction_ctx (ctx : conv_ctx option) (make_call : tc_expr list -> tc_expr) (args : tc_expr list) : tc_expr =
   let in_frame = match ctx with Some c -> c.in_gc_frame | None -> false in
   let extracted = List.map (extract_if_allocating_ctx ctx) args in
+  (* C4 fix: if ANY arg was extracted (it allocates, or leaves gc_roots), then the
+   * remaining INLINE GC-pointer siblings (e.g. a GCFrame-slot read `_gc._art`) are
+   * unsafe — at -O1+ gcc may pre-load them into a register across the allocating
+   * sibling's call; the alloc triggers GC which MOVES the object + updates the slot
+   * but NOT the register → stale pointer flows into the call → UAF/SEGV.
+   * Force-extract each still-inline (stmts=[]) GC-pointer sibling so it is re-read
+   * from its rooted temp/slot AFTER all sibling allocations. Non-GC args (int/bool)
+   * and already-extracted args are left untouched. When no arg was extracted, this
+   * is a no-op (zero overhead, single-arg calls unchanged).
+   * NOTE: the refined list shadows `extracted`, so args'/all_stmts/total_roots AND
+   * non_extracted_pending below all derive from it — keeping pending_stmts collected
+   * exactly once (force-extracted args now report stmts<>[]). *)
+  let any_extracted = List.exists (fun (_, stmts, _) -> stmts <> []) extracted in
+  let extracted =
+    if any_extracted then
+      List.map2 (fun (e, stmts, n) orig_arg ->
+        if stmts = [] && needs_gc_root_tc orig_arg.ctype then
+          extract_force_ctx ctx orig_arg
+        else
+          (e, stmts, n)
+      ) extracted args
+    else
+      extracted
+  in
   let args' = List.map (fun (e, _, _) -> e) extracted in
   let all_stmts = List.concat (List.map (fun (_, stmts, _) -> stmts) extracted) in
   let total_roots = List.fold_left (fun acc (_, _, n) -> acc + n) 0 extracted in
@@ -1851,6 +1875,24 @@ let rec convert_expr (ctx : conv_ctx) (e : texpr) : tc_expr =
       } in
       let body_stmts = convert_stmt body_ctx f.tf_expr in
       let body_stmts = mark_volatile_for_try body_stmts in
+      (* Liveness-at-safepoint GC rooting (FIBERUS_GCROOT_V2).  Same pass as in
+         convert_class_method, applied to closure bodies (see hook there for
+         design notes). *)
+      let body_stmts =
+        if !FiberusGcRoot.enabled then begin
+          let (normd, lifted) = FiberusNormalize.run body_ctx.gc_frame_name body_stmts in
+          List.iter (fun (n, t) -> gc_frame_add_slot body_ctx n t) lifted;
+          let params_for_liveness =
+            ("_closure", TCFibClosure) ::
+            List.map (fun (a : tc_func_arg) -> (a.fa_name, a.fa_type)) args @
+            List.map (fun (c : tc_capture) -> (c.cap_var, c.cap_type)) cl_captures_list
+          in
+          FiberusGcRoot.root_at_safepoints
+            ~frame_name:body_ctx.gc_frame_name
+            ~rooted_vars:body_ctx.gc_frame_rooted_vars
+            ~add_slot:(fun n t -> gc_frame_add_slot body_ctx n t)
+            params_for_liveness normd
+        end else body_stmts in
       (* For non-GC enum params with defaults, emit null-sentinel substitution.
          These are value-type params not tracked in the GC frame but need
          their default applied when the caller passes the null sentinel. *)
@@ -3922,17 +3964,23 @@ and convert_array_literal ctx items result_tc pos =
       else
         expr
     ) items in
-    let sub_pending = collect_pending item_exprs in
-    let sub_gc_roots = sum_gc_roots item_exprs in
-    let result = mk_expr_pos (TCEArrayFromValues {
-      afv_kind = arr_kind;
-      afv_c_type = c_elem_type;
-      afv_values = item_exprs;
-    }) result_tc pos in
-    if sub_pending <> [] then
-      { result with pending_stmts = sub_pending; gc_roots = sub_gc_roots + result.gc_roots }
-    else
-      result
+    (* The (T[]){...} compound literal is a BARE STACK array, not a GCFrame
+     * slot. With evacuating minor GC + precise-only roots, when a later
+     * element's evaluation triggers GC, earlier elements' managed pointers
+     * sitting in the literal go stale (the GC can't find/update them) — they
+     * are copied stale into the result array by fib_*_from_values. Extract
+     * allocating elements into GCFrame slots FIRST, then assemble the literal
+     * from the (re-read) slots — the same sibling-arg discipline call args use
+     * (task #40). extract_if_allocating only slots allocating elements, so
+     * int/float arrays and non-allocating elements are unchanged. *)
+    let make_node vals =
+      mk_expr_pos (TCEArrayFromValues {
+        afv_kind = arr_kind;
+        afv_c_type = c_elem_type;
+        afv_values = vals;
+      }) result_tc pos
+    in
+    wrap_call_with_gc_extraction_ctx (Some ctx) make_node item_exprs
   end
 
 (* ============================================================================
@@ -4895,6 +4943,24 @@ and extract_fiber_closure ctx arg =
       } in
       let body_stmts = convert_stmt body_ctx f.tf_expr in
       let body_stmts = mark_volatile_for_try body_stmts in
+      (* Liveness-at-safepoint GC rooting (FIBERUS_GCROOT_V2).  Same hook as in
+         the regular closure path; the fiber-spawn closure has the same shadow
+         stack / safepoint structure. *)
+      let body_stmts =
+        if !FiberusGcRoot.enabled then begin
+          let (normd, lifted) = FiberusNormalize.run body_ctx.gc_frame_name body_stmts in
+          List.iter (fun (n, t) -> gc_frame_add_slot body_ctx n t) lifted;
+          let params_for_liveness =
+            ("_closure", TCFibClosure) ::
+            List.map (fun (a : tc_func_arg) -> (a.fa_name, a.fa_type)) args @
+            List.map (fun (c : tc_capture) -> (c.cap_var, c.cap_type)) cl_captures_list
+          in
+          FiberusGcRoot.root_at_safepoints
+            ~frame_name:body_ctx.gc_frame_name
+            ~rooted_vars:body_ctx.gc_frame_rooted_vars
+            ~add_slot:(fun n t -> gc_frame_add_slot body_ctx n t)
+            params_for_liveness normd
+        end else body_stmts in
       (* Build prologue *)
       let prologue = ref [TCSGCCtx] in
       let frame_info = gc_frame_build_info_with_inits body_ctx !param_inits in
@@ -7436,6 +7502,29 @@ let convert_class_method ctx name (func : tfunc) is_static class_name =
   (* Peephole: replace fib_bytes_alloc with fib_bytes_alloc_uninitialized
      when a full-range fib_bytes_fill follows in the same scope *)
   let body_stmts = peephole_bytes_alloc_fill body_stmts in
+  (* Liveness-at-safepoint GC rooting (FIBERUS_GCROOT_V2). Runs over body_stmts
+     BEFORE gc_frame_build_info_with_inits below, so slots it adds to body_ctx
+     are picked up by the finalizer.  Two passes:
+       Phase 1 = FiberusNormalize: ANF-lift managed-allocating sub-expressions
+                 into named temps + GCFrame mirrors (eliminates `h(f(),g())`
+                 mid-tree gaps).
+       Phase 2 = FiberusGcRoot:    backward liveness across safepoints + slot
+                 every managed local that is live across one, with read
+                 rewrites + slot publishes (closes the bare-local class that
+                 the FRAME_GAP detector reports). *)
+  let body_stmts =
+    if !FiberusGcRoot.enabled then begin
+      let (normd, slots) = FiberusNormalize.run body_ctx.gc_frame_name body_stmts in
+      List.iter (fun (n, t) -> gc_frame_add_slot body_ctx n t) slots;
+      let params_for_liveness =
+        List.map (fun (a : tc_func_arg) -> (a.fa_name, a.fa_type)) fd_args
+      in
+      FiberusGcRoot.root_at_safepoints
+        ~frame_name:body_ctx.gc_frame_name
+        ~rooted_vars:body_ctx.gc_frame_rooted_vars
+        ~add_slot:(fun n t -> gc_frame_add_slot body_ctx n t)
+        params_for_liveness normd
+    end else body_stmts in
   (* For non-GC enum params with defaults, emit null-sentinel substitution.
      These are value-type params not tracked in the GC frame but need
      their default applied when the caller passes the null sentinel. *)
