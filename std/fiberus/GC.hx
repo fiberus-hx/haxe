@@ -205,4 +205,20 @@ extern class GC {
 	 * @return Threshold in bytes
 	 */
 	public static function getMinorThreshold():Int;
+
+	/**
+	 * Registers an additional root for objects that are only reachable from C/native code
+	 * (e.g. user closures passed to sqlite ConnectionPool.withConnection, pending HTTP work,
+	 * or other lease-style patterns).
+	 *
+	 * The object will be kept alive across major GC cycles until unregisterPendingRoot is called.
+	 *
+	 * This is the proper home for general "pending work" rooting, not inside specific libraries.
+	 */
+	public static function registerPendingRoot(o:Dynamic):Void;
+
+	/**
+	 * Unregisters a root previously registered with registerPendingRoot.
+	 */
+	public static function unregisterPendingRoot(o:Dynamic):Void;
 }
