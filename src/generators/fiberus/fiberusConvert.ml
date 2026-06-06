@@ -3806,7 +3806,14 @@ and convert_expr_as_stmt ctx (e : texpr) : tc_stmt list =
       let saved_try_depth_at_loop = ctx.try_depth_at_loop in
       ctx.try_depth_at_loop <- ctx.try_depth;
       let saved_gc_count = gc_save_count ctx in
-      let yield_stmts = if ctx.loop_depth <= 1 then [TCSYieldPoint] else [] in
+      (* P1c: emit the GC-safepoint poll on EVERY loop back-edge (was gated to
+       * loop_depth<=1). Completes the safepoint substrate so a deeply-nested
+       * compute/marshalling loop cannot starve the STW rendezvous → no hang.
+       * The poll sits at top-of-body (after the prior iteration's TCSGCPop) so
+       * loop-carried roots are settled when the GC may scan this carrier. Macro
+       * is a predicted-not-taken global gc_pause load; a leaf-loop perf exemption
+       * is a measured follow-up if a hot deep loop regresses. *)
+      let yield_stmts = [TCSYieldPoint] in
       let body_stmts = convert_expr_as_stmt ctx body in
       let to_pop = gc_roots_to_pop ctx saved_gc_count in
       let body_with_pop = if to_pop > 0 then begin
@@ -6939,7 +6946,14 @@ and convert_stmt (ctx : conv_ctx) (e : texpr) : tc_stmt list =
       ctx.try_depth_at_loop <- ctx.try_depth;
       let saved_gc_count = gc_save_count ctx in
       (* Yield point for outer loops - inner loops are short-lived *)
-      let yield_stmts = if ctx.loop_depth <= 1 then [TCSYieldPoint] else [] in
+      (* P1c: emit the GC-safepoint poll on EVERY loop back-edge (was gated to
+       * loop_depth<=1). Completes the safepoint substrate so a deeply-nested
+       * compute/marshalling loop cannot starve the STW rendezvous → no hang.
+       * The poll sits at top-of-body (after the prior iteration's TCSGCPop) so
+       * loop-carried roots are settled when the GC may scan this carrier. Macro
+       * is a predicted-not-taken global gc_pause load; a leaf-loop perf exemption
+       * is a measured follow-up if a hot deep loop regresses. *)
+      let yield_stmts = [TCSYieldPoint] in
       let body_stmts = convert_stmt ctx body in
       let to_pop = gc_roots_to_pop ctx saved_gc_count in
       let body_with_pop = if to_pop > 0 then begin

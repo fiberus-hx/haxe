@@ -71,7 +71,19 @@ let rec rewrite_expr (frame : string) (to_rewrite : SS.t) (e : tc_expr) : tc_exp
         TCEAddrOf s
     | TCEBinop (op, a, b) -> TCEBinop (op, r a, r b)
     | TCEUnop (op, s) -> TCEUnop (op, r s)
-    | TCEAssign (lhs, rhs) -> TCEAssign (r lhs, r rhs)
+    | TCEAssign (lhs, rhs) ->
+        (* Do NOT rewrite a slotted-local assignment TARGET: the local must be
+         * written so the trailing publish (_gc.x = x in expand_stmt) mirrors the
+         * fresh value into the slot. Rewriting the target to `_gc.x = rhs` leaves
+         * the C local unassigned, and the publish then clobbers the correct slot
+         * value with the uninitialized local (task #150 SwaggerUI escapeJs
+         * regression: specUrl read back as stack garbage). The RHS and any
+         * non-direct-local lvalue (field/arrow/deref) are still rewritten. *)
+        let lhs' = match lhs.cexpr with
+          | TCELocal name when SS.mem name to_rewrite -> lhs
+          | _ -> r lhs
+        in
+        TCEAssign (lhs', r rhs)
     | TCEAssignOp (op, lhs, rhs) -> TCEAssignOp (op, r lhs, r rhs)
     | TCECast (t, s) -> TCECast (t, r s)
     | TCETernary (c, t, f) -> TCETernary (r c, r t, r f)
@@ -159,7 +171,21 @@ and rewrite_stmt (frame : string) (to_rewrite : SS.t) (s : tc_stmt) : tc_stmt =
       TCSTry {
         try_body = List.concat_map (expand_stmt frame to_rewrite) t.try_body;
         try_catches = List.map (fun c ->
-          { c with catch_body = List.concat_map (expand_stmt frame to_rewrite) c.catch_body }
+          let body = List.concat_map (expand_stmt frame to_rewrite) c.catch_body in
+          (* The catch var is bound to a bare C local by the source writer
+           * (`<var> = _fib_caught_exc;`), NOT via a TCSVar — so expand_stmt's
+           * post-def publish never fires for it.  When its reads are routed to
+           * _gc.<var> (it's in to_rewrite), the slot stays zero-initialised =>
+           * caught exception reads back NULL.  Publish the bare local into the
+           * slot at catch entry, mirroring make_publish for TCSVar. *)
+          let body =
+            if SS.mem c.catch_var to_rewrite then
+              let local = { cexpr = TCELocal c.catch_var; ctype = c.catch_type;
+                            cpos = Globals.null_pos; gc_roots = 0; pending_stmts = [] } in
+              TCSGCFrameAssign (frame, c.catch_var, local) :: body
+            else body
+          in
+          { c with catch_body = body }
         ) t.try_catches;
       }
   | TCSForceMature inner ->
@@ -186,11 +212,15 @@ and expand_stmt (frame : string) (to_rewrite : SS.t) (s : tc_stmt) : tc_stmt lis
   in
   let s' = rewrite_stmt frame to_rewrite s in
   match s with
-  | TCSVar vd when SS.mem vd.vd_name to_rewrite ->
-      (* The bare C local still exists (it's the destination of the init
-       * expression's allocating call); we mirror its value into the slot
-       * immediately after.  Subsequent reads of [vd.vd_name] are already
-       * rewritten to _gc.name. *)
+  | TCSVar vd when SS.mem vd.vd_name to_rewrite && vd.vd_init <> None ->
+      (* The bare C local holds the init expression's (possibly allocating)
+       * value; mirror it into the slot immediately after. Subsequent reads of
+       * [vd.vd_name] are already rewritten to _gc.name.
+       * ONLY when there IS an initializer: a no-init decl (e.g. an if/else
+       * result temp assigned later in both branches) has nothing to publish
+       * yet — publishing the uninitialized local would write stack garbage into
+       * a live GC root slot across the next safepoint (task #150). Its real
+       * value is published by the later assignment (TCEAssign case below). *)
       [s'; make_publish vd.vd_name vd.vd_type]
   | TCSExpr ({ cexpr = TCEAssign ({ cexpr = TCELocal n; ctype = t; _ }, _); _ })
       when SS.mem n to_rewrite ->
