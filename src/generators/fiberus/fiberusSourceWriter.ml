@@ -975,17 +975,25 @@ and write_stmt (w : writer) (s : tc_stmt) : unit =
          GC-rooted types are pointer-sized (8 bytes).  The GC scanner walks
          the frame as (void** )(frame+1) for `count` entries, so we must
          account for the wider FibDynamic fields. *)
-      let n = List.fold_left (fun acc slot ->
-        acc + (if is_fib_dynamic slot.gfs_type then 2 else 1)
-      ) 0 info.gfi_slots in
+      (* Typed-root layout (GC Root #1 fix): group pure-pointer slots first, then the
+         FibDynamic boxes, and record dyn_count in the header. The GC then walks the
+         leading pointer slots directly and scans each trailing FibDynamic's managed
+         value union by type (fib_dynamic_gc_ptr) — NEVER its {type,pad} word-0, which
+         the old flat scan fed to the evacuator/marker as a pointer (the (X<<32)|tag
+         torn-slot crash). `n` stays the total pointer-word count (FibDynamic = 2). *)
+      let ptr_slots = List.filter (fun s -> not (is_fib_dynamic s.gfs_type)) info.gfi_slots in
+      let dyn_slots = List.filter (fun s -> is_fib_dynamic s.gfs_type) info.gfi_slots in
+      let ordered = ptr_slots @ dyn_slots in
+      let dyn_count = List.length dyn_slots in
+      let n = List.length ptr_slots + 2 * dyn_count in
       if n > 0 then begin
         writef w "struct { GCFrame _hdr;";
         List.iter (fun slot ->
           write w " ";
           write_type w slot.gfs_type;
           writef w " %s;" slot.gfs_name
-        ) info.gfi_slots;
-        writef w " } %s = { { FIB_CTX ? FIB_CTX->topFrame : NULL, %d }" info.gfi_name n;
+        ) ordered;
+        writef w " } %s = { { FIB_CTX ? FIB_CTX->topFrame : NULL, %d, %d }" info.gfi_name n dyn_count;
         List.iter (fun slot ->
           write w ", ";
           (match slot.gfs_init with
@@ -996,7 +1004,7 @@ and write_stmt (w : writer) (s : tc_stmt) : unit =
               write w "(FibDynamic){0}"
             else
               write w "NULL")
-        ) info.gfi_slots;
+        ) ordered;
         write w " };";
         newline w;
         writef w "GC_FRAME_PUSH(FIB_CTX, %s);" info.gfi_name;
