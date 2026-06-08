@@ -7777,6 +7777,27 @@ let convert_constructor ctx (c : tclass) =
             let init_body_stmts = convert_stmt init_body_ctx func.tf_expr in
             let init_body_stmts = dyn_init_stmts @ init_body_stmts in
             let init_body_stmts = mark_volatile_for_try init_body_stmts in
+            (* GCROOT_V2 (oversight fix): constructor bodies were never run through
+               the Normalize+GcRoot pipeline that convert_class_method uses, so a
+               managed receiver in `recv->field = call()` could be materialized
+               before the RHS safepoint and held stale (callee-saved reg) across
+               it — measured @ sqlite3_ResultSet_init:120, two K=8 cores. Run the
+               same two passes here so ctor bodies get ANF lifting + liveness-at-
+               safepoint rooting, identical to methods. *)
+            let init_body_stmts =
+              if !FiberusGcRoot.enabled then begin
+                let (normd, slots) = FiberusNormalize.run init_body_ctx.gc_frame_name init_body_stmts in
+                List.iter (fun (n, t) -> gc_frame_add_slot init_body_ctx n t) slots;
+                let params_for_liveness =
+                  List.map (fun (a : tc_func_arg) -> (a.fa_name, a.fa_type))
+                    ({ fa_name = "this"; fa_type = this_tc } :: tc_args)
+                in
+                FiberusGcRoot.root_at_safepoints
+                  ~frame_name:init_body_ctx.gc_frame_name
+                  ~rooted_vars:init_body_ctx.gc_frame_rooted_vars
+                  ~add_slot:(fun n t -> gc_frame_add_slot init_body_ctx n t)
+                  params_for_liveness normd
+              end else init_body_stmts in
             ctx.closures <- init_body_ctx.closures @ ctx.closures;
             ctx.closure_counter <- init_body_ctx.closure_counter;
             ctx.spawn_counter <- init_body_ctx.spawn_counter;

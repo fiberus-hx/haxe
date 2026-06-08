@@ -102,6 +102,37 @@ let rec is_allocating (e : tc_expr) : bool =
 let should_lift (e : tc_expr) : bool =
   needs_gc_root_tc e.ctype && is_allocating e
 
+(* Does evaluating [e] run a safepoint (a call/allocation that may collect)?
+ * Local mirror of FiberusLiveness.expr_contains_call (208) — kept here rather
+ * than depended-on, same convention as is_allocating above (keep in sync). *)
+let rec expr_has_call (e : tc_expr) : bool =
+  match e.cexpr with
+  | TCECall _ | TCEVtableCall _ | TCEDynamicCall _ | TCEClosureCall _ -> true
+  | TCENew _ | TCEStringConcat _ | TCEAnonObject _ | TCEArrayDecl _
+  | TCEClosureCreate _ | TCEString _ -> true
+  | TCEBox (sub, _) | TCEUnbox (sub, _) | TCECast (_, sub) -> expr_has_call sub
+  | TCEDot (sub, _) | TCEArrow (sub, _) | TCEParentField (sub, _, _) -> expr_has_call sub
+  | TCEArrayGet { arr; idx; _ } -> expr_has_call arr || expr_has_call idx
+  | TCETernary (c, t, f) -> expr_has_call c || expr_has_call t || expr_has_call f
+  | TCEBinop (_, a, b) -> expr_has_call a || expr_has_call b
+  | TCEUnop (_, sub) -> expr_has_call sub
+  | TCEAssign (l, r) | TCEAssignOp (_, l, r) -> expr_has_call l || expr_has_call r
+  | TCEComma es -> List.exists expr_has_call es
+  | TCEBlock (_, Some r) -> expr_has_call r
+  | _ -> false
+
+(* A field store through a MANAGED (movable) receiver pointer: obj->f / obj.f
+ * where obj is GC-managed. The receiver is materialized via the load barrier
+ * (fib_null_check/fib_follow_forward); if a safepoint in the RHS moves obj, a
+ * receiver cached in a callee-saved register goes stale -> the store lands on
+ * the dead pre-move copy. (Array-element stores and method receivers share this
+ * hazard but compile to runtime-helper calls where it is an arg-ordering issue;
+ * not observed in the K=8 cores, so not handled here.) *)
+let managed_receiver_store (lhs : tc_expr) : bool =
+  match lhs.cexpr with
+  | TCEArrow (sub, _) | TCEField (sub, _) -> needs_gc_root_tc sub.ctype
+  | _ -> false
+
 let mk_local name ctype cpos =
   { cexpr = TCELocal name; ctype; cpos; gc_roots = 0; pending_stmts = [] }
 
@@ -213,7 +244,25 @@ and norm_children (e0 : tc_expr) : tc_stmt list * tc_expr =
   | TCEAssign (lhs, rhs) ->
       let (pl, lhs') = norm_children lhs in   (* lvalue: normalize inner, don't lift *)
       let (pr, rhs') = norm_operand rhs in
-      (pl @ pr, rebuild (TCEAssign (lhs', rhs')))
+      (* Moving-GC sequencing hazard (measured @ sqlite3_ResultSet_init:120, two
+       * K=8 cores): the RHS is a safepoint call whose result is NON-managed, so
+       * should_lift was false and it stayed inline as `recv->field = call(...)`.
+       * GCC may compute the managed receiver (load barrier) BEFORE the call and
+       * hold it in a callee-saved reg across it; a minor GC then evacuates the
+       * (fresh, young) receiver object + updates its root slot, leaving the
+       * cached register stale -> the store lands on the dead pre-evac copy.
+       * Lift the RHS to a prelude temp so the store's receiver is re-derived
+       * from its (updated) slot AFTER the call. The temp is a plain local: its
+       * value is non-managed (managed results are already lifted by norm_operand
+       * above) and it is not live across any safepoint, so GcRoot leaves it be.
+       * The fix is the statement boundary (eval order), not rooting. *)
+      if managed_receiver_store lhs' && expr_has_call rhs' then
+        let name = gen_anf_name () in
+        let typ = rhs'.ctype in
+        let decl = mk_temp_decl name typ rhs' in
+        (pl @ pr @ [decl], rebuild (TCEAssign (lhs', mk_local name typ rhs'.cpos)))
+      else
+        (pl @ pr, rebuild (TCEAssign (lhs', rhs')))
   | TCEAssignOp (op, lhs, rhs) ->
       let (pl, lhs') = norm_children lhs in
       let (pr, rhs') = norm_operand rhs in
