@@ -121,6 +121,21 @@ let mk_slot_ref frame name ctype cpos =
 let cur_frame = ref "_gc"
 let lifted_slots : (string * tc_type) list ref = ref []
 
+(* Take the first n elements (the n most-recently prepended _anf slots). *)
+let rec take n l = if n <= 0 then [] else match l with [] -> [] | x :: r -> x :: take (n - 1) r
+
+(* Clear-after-last-use: null each given slot so a dead _anf temp stops being a
+ * dangling GC root (a stale slot can alias a freed+recycled block under the
+ * multi-core GC -> off-by-header markId smear). _anf temps are SINGLE-USE (lifted
+ * into exactly one operand position; norm_children drops duplicate pending), and
+ * lifts only happen in straight-line statement positions (conditions are left
+ * verbatim), so clearing right after the statement that consumed them follows the
+ * single use on every path -> sound by construction, NO liveness needed. mk_null
+ * is type-aware (NULL for pointer slots, fib_dynamic_null() for FibDynamic); same
+ * clear convert emits for its block-local temps at fiberusConvert.ml:6881. *)
+let clears_for (slots : (string * tc_type) list) : tc_stmt list =
+  List.map (fun (name, typ) -> TCSGCFrameAssign (!cur_frame, name, mk_null typ)) slots
+
 (* ---- the transform: mutually recursive over stmts / exprs ---- *)
 
 let rec normalize_body (stmts : tc_stmt list) : tc_stmt list =
@@ -293,22 +308,30 @@ and norm_children (e0 : tc_expr) : tc_stmt list * tc_expr =
 (* Statement-level expr position: hoist this expr's authoritative (bubbled)
  * pending_stmts as real preludes, then normalize the now-pending-free expr.
  * Mirrors the baseline writer, which flushes pending only at statement level. *)
-and norm_top (e : tc_expr) : tc_stmt list * tc_expr =
+and norm_top (e : tc_expr) : tc_stmt list * tc_expr * (string * tc_type) list =
   let p = normalize_body e.pending_stmts in
+  (* Snapshot AFTER pending: pending lifts are cleared by their own recursion
+   * (each pending leaf stmt clears below), so exclude them from this statement's
+   * delta. The remaining `added` slots are this statement's _anf lifts. *)
+  let before = List.length !lifted_slots in
   let (pre, e') = norm_children { e with pending_stmts = [] } in
-  (p @ pre, e')
+  let added = List.length !lifted_slots - before in
+  (p @ pre, e', take added !lifted_slots)
 
 and normalize_stmt (s : tc_stmt) : tc_stmt list =
   match s with
-  | TCSExpr e -> let (pre, e') = norm_top e in pre @ [TCSExpr e']
+  | TCSExpr e -> let (pre, e', sl) = norm_top e in pre @ [TCSExpr e'] @ clears_for sl
   | TCSVar ({ vd_init = Some e; _ } as vd) ->
-      let (pre, e') = norm_top e in pre @ [TCSVar { vd with vd_init = Some e' }]
+      let (pre, e', sl) = norm_top e in pre @ [TCSVar { vd with vd_init = Some e' }] @ clears_for sl
   | TCSVar _ -> [s]
-  | TCSReturn (Some e) -> let (pre, e') = norm_top e in pre @ [TCSReturn (Some e')]
+  (* return / throw EXIT (or unwind to a catch): the lifted value is the
+   * returned/thrown object (must survive) or dies at GC_FRAME_POP with no later
+   * safepoint -> no clear (a post-stmt clear would also be unreachable). *)
+  | TCSReturn (Some e) -> let (pre, e', _) = norm_top e in pre @ [TCSReturn (Some e')]
   | TCSReturn None -> [s]
-  | TCSThrow e -> let (pre, e') = norm_top e in pre @ [TCSThrow e']
+  | TCSThrow e -> let (pre, e', _) = norm_top e in pre @ [TCSThrow e']
   | TCSGCFrameAssign (f, slot, e) ->
-      let (pre, e') = norm_top e in pre @ [TCSGCFrameAssign (f, slot, e')]
+      let (pre, e', sl) = norm_top e in pre @ [TCSGCFrameAssign (f, slot, e')] @ clears_for sl
   (* Control-flow conditions / scrutinees are left VERBATIM (their pending flush
    * exactly as baseline). Conditions are re-evaluated (loops) or rare gap sites;
    * normalizing only the bodies is the safe Phase-1 scope — lifting out of a
