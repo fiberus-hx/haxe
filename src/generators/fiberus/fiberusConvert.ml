@@ -323,6 +323,62 @@ let gc_frame_build_info_with_inits ctx param_inits =
     ) slots;
   }
 
+(* GUARANTEE every return in a framed function pops its GCFrame (task#30 root
+ * fix). Pop emission during statement conversion keys on gc_frame_slots as
+ * known SO FAR; slots registered later in the pass (_anf temps, stack-alloc
+ * field tracking) plus the expression-position TReturn path made some returns
+ * skip the pop (observed shapes: Sys_stderr's `return <static>`, __hx_init's
+ * early `return;`). A skipped pop leaves fiber->gc_context->topFrame pointing
+ * at the returned function's DEAD stack frame until the caller pops — any
+ * minor GC in that window walks garbage instead of the live chain and reaps
+ * reachable young objects (the K=8 bind_text/stringify reap family).
+ * Run this AFTER the final slot list is known (function finalize, where
+ * has_gc_slots is decided): rewrite the body so every TCSReturn is directly
+ * preceded by TCSGCFramePop. Value returns are wrapped `{ T __ret_fp = expr;
+ * POP; return __ret_fp; }` so the return expression still evaluates BEFORE
+ * the frame unlinks (it may reference _gc slots or allocate). Idempotent:
+ * returns already preceded by a pop (the normal converter output) are kept
+ * as-is; TCSComment/TCSLine between pop and return stay transparent. *)
+let rec gc_ensure_frame_pops frame_name (stmts : tc_stmt list) : tc_stmt list =
+  let rec fix_one st = match st with
+    | TCSBlock b -> TCSBlock (gc_ensure_frame_pops frame_name b)
+    | TCSIf (c, t, e) ->
+        TCSIf (c, gc_ensure_frame_pops frame_name t,
+               (match e with None -> None | Some es -> Some (gc_ensure_frame_pops frame_name es)))
+    | TCSWhile (c, b, dw) -> TCSWhile (c, gc_ensure_frame_pops frame_name b, dw)
+    | TCSFor (i, c, u, b) -> TCSFor (i, c, u, gc_ensure_frame_pops frame_name b)
+    | TCSSwitch sw ->
+        TCSSwitch { sw with
+          sw_cases = List.map (fun (vs, b) -> (vs, gc_ensure_frame_pops frame_name b)) sw.sw_cases;
+          sw_default = (match sw.sw_default with None -> None | Some b -> Some (gc_ensure_frame_pops frame_name b)) }
+    | TCSTry tr ->
+        TCSTry { try_body = gc_ensure_frame_pops frame_name tr.try_body;
+                 try_catches = List.map (fun cth ->
+                   { cth with catch_body = gc_ensure_frame_pops frame_name cth.catch_body }) tr.try_catches }
+    | TCSForceMature s -> TCSForceMature (fix_one s)
+    | s -> s
+  in
+  let rec go acc popped = function
+    | [] -> List.rev acc
+    | (TCSGCFramePop _ as s) :: rest -> go (s :: acc) true rest
+    | ((TCSComment _ | TCSLine _) as s) :: rest -> go (s :: acc) popped rest
+    | (TCSReturn None as s) :: rest ->
+        if popped then go (s :: acc) false rest
+        else go (s :: TCSGCFramePop frame_name :: acc) false rest
+    | (TCSReturn (Some e) as s) :: rest ->
+        if popped then go (s :: acc) false rest
+        else begin
+          let blk = TCSBlock [
+            TCSVar { vd_name = "__ret_fp"; vd_type = e.ctype; vd_init = Some e;
+                     vd_static = false; vd_const = false; vd_volatile = false };
+            TCSGCFramePop frame_name;
+            TCSReturn (Some (mk_expr (TCELocal "__ret_fp") e.ctype)) ] in
+          go (blk :: acc) false rest
+        end
+    | s :: rest -> go (fix_one s :: acc) false rest
+  in
+  go [] false stmts
+
 (* ============================================================================
  * GC-Aware Conversion Helpers
  * ============================================================================ *)
@@ -1937,6 +1993,7 @@ let rec convert_expr (ctx : conv_ctx) (e : texpr) : tc_expr =
         let frame_pop = if has_gc_slots then [TCSGCFramePop frame_name] else [] in
         temp_pop @ frame_pop
       end else [] in
+      let body_stmts = if has_gc_slots then gc_ensure_frame_pops frame_name body_stmts else body_stmts in
       let full_body = !prologue @ body_stmts @ epilogue in
       (* Sync any nested closures from body back to outer context *)
       ctx.closures <- body_ctx.closures @ ctx.closures;
@@ -4992,8 +5049,9 @@ and extract_fiber_closure ctx arg =
         let frame_pop = if has_gc_slots then [TCSGCFramePop frame_name] else [] in
         temp_pop @ frame_pop
       end else [] in
+      let body_stmts = if has_gc_slots then gc_ensure_frame_pops frame_name body_stmts else body_stmts in
       let full_body = !prologue @ body_stmts @ epilogue in
-      
+
       (* Sync nested closures back to parent context *)
       ctx.closures <- body_ctx.closures;
       
@@ -7597,7 +7655,7 @@ let convert_class_method ctx name (func : tfunc) is_static class_name =
     fd_name = func_name;
     fd_ret = ret_type;
     fd_args = fd_args;
-    fd_body = !prologue @ body_stmts @ epilogue;
+    fd_body = !prologue @ (if has_gc_slots then gc_ensure_frame_pops frame_name body_stmts else body_stmts) @ epilogue;
     fd_static = false;
     fd_inline = false;
     fd_attrs = [];
