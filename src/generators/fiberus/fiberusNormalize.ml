@@ -167,6 +167,33 @@ let rec take n l = if n <= 0 then [] else match l with [] -> [] | x :: r -> x ::
 let clears_for (slots : (string * tc_type) list) : tc_stmt list =
   List.map (fun (name, typ) -> TCSGCFrameAssign (!cur_frame, name, mk_null typ)) slots
 
+(* Argument-list safepoint serialization (task#30, 2026-06-12): C argument
+ * evaluation order is unspecified, and by-value managed siblings (FibDynamic /
+ * pointer slot reads) are materialized into the outgoing argument area — which
+ * is NOT a GC root. If another argument's evaluation embeds an allocating
+ * call, the already-materialized sibling copy goes stale when a minor moves
+ * the object (measured: ArticleRecordUtils criteria anon field "rawValue"
+ * holding a husk pointer; EVAC_LEFT_FWDSTUB detector; FIBERUS_NONMOVING=1
+ * suppressing all crashes confirms the moving window). Managed-RESULT call
+ * args are already slot-lifted by norm_operand (is_allocating's managed-call
+ * catch-all); what remains are non-managed-result expressions — e.g. bool
+ * &&-chains with embedded to_string/parseInt, boxed to FibDynamic only at
+ * emission — whose calls stay inline in the argument list. Rule: in any call
+ * with 2+ arguments where any argument still contains a call, lift EVERY
+ * call-containing argument into a sequenced prelude temp so the final call's
+ * argument materialization runs with zero safepoints. Plain temps suffice:
+ * the lifted results are non-managed by construction. Argument evaluation is
+ * unconditional in C, so the hoist is semantics-preserving (unlike &&-RHS). *)
+let serialize_args ((pre, args) : tc_stmt list * tc_expr list) : tc_stmt list * tc_expr list =
+  if List.length args >= 2 && List.exists expr_has_call args then
+    List.fold_left (fun (p, outs) a ->
+      if expr_has_call a && a.ctype <> TCVoid then
+        let name = gen_anf_name () in
+        let decl = mk_temp_decl name a.ctype a in
+        (p @ [decl], outs @ [mk_local name a.ctype a.cpos])
+      else (p, outs @ [a])) (pre, []) args
+  else (pre, args)
+
 (* ---- the transform: mutually recursive over stmts / exprs ---- *)
 
 let rec normalize_body (stmts : tc_stmt list) : tc_stmt list =
@@ -274,27 +301,28 @@ and norm_children (e0 : tc_expr) : tc_stmt list * tc_expr =
       let (pc, c') = norm_operand c in (pc, rebuild (TCETernary (c', t, f)))
   | TCEComma es -> let (p, es') = norm_operands es in (p, rebuild (TCEComma es'))
 
-  (* Calls — receiver/args unconditional. *)
+  (* Calls — receiver/args unconditional. serialize_args closes the C
+   * argument-evaluation-order hazard (see its header). *)
   | TCECall (target, args) ->
       let (pt, target') = match target with
         | TCTFuncPtr fp -> let (p, fp') = norm_operand fp in (p, TCTFuncPtr fp')
         | TCTFunc _ | TCTMethod _ | TCTMacro _ -> ([], target) in
-      let (pa, args') = norm_operands args in
+      let (pa, args') = serialize_args (norm_operands args) in
       (pt @ pa, rebuild (TCECall (target', args')))
   | TCEVtableCall r ->
       let (po, obj') = norm_operand r.obj in
-      let (pa, args') = norm_operands r.args in
+      let (pa, args') = serialize_args (norm_operands r.args) in
       (po @ pa, rebuild (TCEVtableCall { r with obj = obj'; args = args' }))
   | TCEClosureCall r ->
       let (pc, clo') = norm_operand r.closure in
-      let (pa, args') = norm_operands r.args in
+      let (pa, args') = serialize_args (norm_operands r.args) in
       (pc @ pa, rebuild (TCEClosureCall { r with closure = clo'; args = args' }))
   | TCEDynamicCall r ->
       (* The dynamic-call receiver is emitted as a by-value FibDynamic, but its
        * ctype is the logical TCFibClosure — a typed temp would mismatch
        * (FibClosure* vs FibDynamic). Normalize inside it, never self-lift it. *)
       let (pc, clo') = norm_children r.closure in
-      let (pa, args') = norm_operands r.args in
+      let (pa, args') = serialize_args (norm_operands r.args) in
       (pc @ pa, rebuild (TCEDynamicCall { r with closure = clo'; args = args' }))
   | TCEMethodClosure r ->
       (match r.mc_obj with
@@ -311,7 +339,11 @@ and norm_children (e0 : tc_expr) : tc_stmt list * tc_expr =
       let (pi, idx') = norm_operand acc.idx in
       let (pv, v') = norm_operand v in
       (pa @ pi @ pv, rebuild (TCEArraySet ({ acc with arr = arr'; idx = idx' }, v')))
-  | TCEArrayDecl (es, t) -> let (p, es') = norm_operands es in (p, rebuild (TCEArrayDecl (es', t)))
+  | TCEArrayDecl (es, t) ->
+      (* Elements materialize as fib_array_from_values(...) arguments — same C
+       * evaluation-order hazard as call args. *)
+      let (p, es') = serialize_args (norm_operands es) in
+      (p, rebuild (TCEArrayDecl (es', t)))
   | TCEArrayLength (sub, k) -> let (p, s') = norm_operand sub in (p, rebuild (TCEArrayLength (s', k)))
   | TCEArrayFromValues r ->
       let (p, vs') = norm_operands r.afv_values in (p, rebuild (TCEArrayFromValues { r with afv_values = vs' }))
@@ -324,15 +356,22 @@ and norm_children (e0 : tc_expr) : tc_stmt list * tc_expr =
   | TCEEnumIndex sub -> let (p, s') = norm_operand sub in (p, rebuild (TCEEnumIndex s'))
   | TCEEnumParam (sub, i) -> let (p, s') = norm_operand sub in (p, rebuild (TCEEnumParam (s', i)))
   | TCEEnumConstruct (en, c, args) ->
-      let (p, args') = norm_operands args in (p, rebuild (TCEEnumConstruct (en, c, args')))
+      let (p, args') = serialize_args (norm_operands args) in
+      (p, rebuild (TCEEnumConstruct (en, c, args')))
 
   (* Objects. *)
-  | TCENew (n, args) -> let (p, args') = norm_operands args in (p, rebuild (TCENew (n, args')))
+  | TCENew (n, args) ->
+      let (p, args') = serialize_args (norm_operands args) in
+      (p, rebuild (TCENew (n, args')))
   | TCEInstanceOf (sub, s) -> let (p, s') = norm_operand sub in (p, rebuild (TCEInstanceOf (s', s)))
   | TCEAnonObject (fields, heap) ->
       let (p, fields') = List.fold_left (fun (pre, acc) (n, ve) ->
         let (pp, ve') = norm_operand ve in (pre @ pp, acc @ [(n, ve')])) ([], []) fields in
-      (p, rebuild (TCEAnonObject (fields', heap)))
+      (* Field values materialize as FIB_ANON_HEAP_N macro arguments — same C
+       * evaluation-order hazard as call args (the measured "rawValue" kill). *)
+      let (p, vals') = serialize_args (p, List.map snd fields') in
+      let fields'' = List.map2 (fun (n, _) v -> (n, v)) fields' vals' in
+      (p, rebuild (TCEAnonObject (fields'', heap)))
 
   (* Strings. *)
   | TCEStringConcat (a, b) ->
