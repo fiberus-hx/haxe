@@ -2229,6 +2229,13 @@ and convert_binop_expr ctx op e1 e2 result_tc pos =
             if rhs.pending_stmts <> [] then
               { conv with pending_stmts = rhs.pending_stmts; gc_roots = rhs.gc_roots + conv.gc_roots }
             else conv
+        | _, TCFibArray lk, TCFibArray rk when lk <> rk ->
+            (* Array element-kind mismatch (e.g. a generic-erased local from a
+               Map<_,Array<Int>> value assigned a specialized [] literal). Delegate
+               to coerce_to_type, which pointer-casts specialized<->generic and
+               element-converts generic->specialized. Without this the assignment
+               emits an incompatible array pointer type (-Wincompatible-pointer-types). *)
+            coerce_to_type rhs e1_expr.ctype
         | _ -> rhs
       in
       (* Check if RHS is an assignment that may modify the same lvalue.
@@ -3247,7 +3254,13 @@ and convert_field_assign ctx e1 e2 pos =
          1. Direct pointer field: use FIBRIX_WRITE_BARRIER(obj, ptr)
          2. FibDynamic field: use FIBRIX_WRITE_BARRIER_DYNAMIC(obj, boxed_val)
             The dynamic variant extracts the pointer from the tagged union at runtime. *)
-      let needs_ptr_barrier = is_instance_field && needs_write_barrier_tc rhs_tc
+      (* A write barrier records that a pointer slot in `obj` now references
+         `rhs`; it must be gated on the DESTINATION field type, not the RHS.
+         Gating on rhs_tc wrongly barriered primitive fields assigned from a
+         Dynamic source (e.g. `obj.posX = row.get("posX")`), emitting
+         FIBRIX_WRITE_BARRIER(obj, <double>) -> hard C error for floats and
+         bogus int->void* warnings. *)
+      let needs_ptr_barrier = is_instance_field && needs_write_barrier_tc effective_lhs_tc
         && effective_lhs_tc <> TCFibDynamic in
       let needs_dyn_barrier = is_instance_field && needs_write_barrier_tc rhs_tc
         && effective_lhs_tc = TCFibDynamic in
@@ -4160,6 +4173,13 @@ and convert_field_access ctx obj fa result_tc pos =
           let arr_expr, actual_kind = match safe_arr.ctype with
             | TCFibDynamic ->
               mk_expr (TCECall (TCTFunc "fib_dynamic_to_array", [safe_arr])) (TCFibArray TCArrGeneric), TCArrGeneric
+            | TCFibArray k ->
+              (* Use the receiver's actual C array kind, not the Haxe element type.
+                 A specialized array generic-erased through a Map/Dynamic value is
+                 declared FibArray* (generic) while its Haxe type still says
+                 Array<Int>; trusting arr_kind would emit fib_int_array_length on a
+                 FibArray* (-Wincompatible-pointer-types). *)
+              safe_arr, k
             | _ -> safe_arr, arr_kind
           in
           mk_expr_pos (TCEArrayLength (arr_expr, actual_kind)) TCInt32 pos
@@ -5765,7 +5785,14 @@ and convert_call ctx callee args result_tc pos =
         (* Numeric truncation: Float -> Int *)
         mk_expr (TCECast (param_tc, arg_expr)) param_tc
       else
-        arg_expr
+        (* Delegate remaining structural coercions to coerce_to_type so call
+           arguments are cast like assignments/var-inits. Notably a concrete
+           class passed to an interface-typed parameter (TCFibClass src ->
+           TCFibClass tgt, e.g. SqliteStorage -> StorageEngine) needs an explicit
+           pointer cast; without it the C call passes an incompatible pointer
+           type (-Wincompatible-pointer-types). The null/Dynamic/numeric cases
+           are already handled above and return before reaching here. *)
+        coerce_to_type arg_expr param_tc
     in
     (* Propagate pending_stmts from the original argument expression *)
     if arg_expr.pending_stmts <> [] && result.pending_stmts = [] then
@@ -6812,8 +6839,16 @@ and convert_tvar_stmt (ctx : conv_ctx) (v : tvar) (init_opt : texpr option) : tc
             gc_frame_add_slot ctx name vtype;
             []
           end else begin
-            (* Non-GC type or legacy mode: emit the local variable declaration *)
-            let var_stmt = TCSVar { vd_name = name; vd_type = vtype; vd_init = None; vd_static = false; vd_const = false; vd_volatile = false } in
+            (* Non-GC type or legacy mode: emit the local variable declaration.
+               Zero-initialize primitive scalars. Haxe guarantees definite
+               assignment before use, but when the value is assigned only inside
+               a following switch/if (e.g. `var v = switch(e) {...}`, lowered to a
+               bare decl + assigning switch) the C compiler cannot prove it and
+               warns -Wmaybe-uninitialized. The zero is a dead store the optimizer
+               removes; it never masks a real bug given Haxe's definite assignment. *)
+            let prim_init = if is_primitive vtype && vtype <> TCVoid
+              then Some (mk_expr (TCERaw "0") vtype) else None in
+            let var_stmt = TCSVar { vd_name = name; vd_type = vtype; vd_init = prim_init; vd_static = false; vd_const = false; vd_volatile = false } in
             if needs_gc_root_tc vtype then begin
               ctx.gc_local_count <- ctx.gc_local_count + 1;
               var_stmt :: [TCSGCPush (mk_expr (TCELocal name) vtype)]
