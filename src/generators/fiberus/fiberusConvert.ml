@@ -3279,16 +3279,23 @@ and convert_field_assign ctx e1 e2 pos =
          * SATB deletion barrier: log old value before overwrite for concurrent marking.
          * For expressions with side effects (calls, allocations), extract rhs
          * into a temp variable first to avoid double-evaluation. *)
-        let rhs, seq_stmts =
-          if is_allocating_expr rhs then begin
-            let tmp_name = Printf.sprintf "_wb_%d" ctx.temp_counter in
-            ctx.temp_counter <- ctx.temp_counter + 1;
-            let tmp_var = TCSVar { vd_name = tmp_name; vd_type = rhs.ctype; vd_init = Some rhs;
-              vd_static = false; vd_const = false; vd_volatile = false } in
-            mk_expr (TCELocal tmp_name) rhs.ctype, seq_stmts @ [tmp_var]
-          end else
-            rhs, seq_stmts
-        in
+        (* Always extract rhs into a temp BEFORE the SATB/barrier/store sequence,
+         * matching the FibDynamic path below. The previous is_allocating_expr gate
+         * was an incomplete predicate: a builtin allocator whose call node carries a
+         * TCRaw C type (e.g. fib_bytes_alloc from `new BytesData()`) is not seen as
+         * GC-typed by the catch-all, so it slipped through, was inlined 3x, AND let
+         * the store's receiver be computed before the alloc ran. A minor GC that
+         * evacuated a freshly-allocated receiver during that alloc then left the store
+         * hitting the dead from-space copy, so the live object's pointer field stayed
+         * NULL (rr-proven: BytesBuffer.b==NULL -> empty HMAC -> PBKDF2 deriveKey
+         * corruption). Materializing unconditionally allocates once and forces the
+         * receiver to be re-read fresh after the alloc. *)
+        let tmp_name = Printf.sprintf "_wb_%d" ctx.temp_counter in
+        ctx.temp_counter <- ctx.temp_counter + 1;
+        let tmp_var = TCSVar { vd_name = tmp_name; vd_type = rhs.ctype; vd_init = Some rhs;
+          vd_static = false; vd_const = false; vd_volatile = false } in
+        let rhs = mk_expr (TCELocal tmp_name) rhs.ctype in
+        let seq_stmts = seq_stmts @ [tmp_var] in
         let satb_log = mk_expr (TCECall (TCTMacro "FIBRIX_SATB_LOG", [lhs_expr])) TCVoid in
         (* Task #95 H-K: Dijkstra insertion barrier — also SATB-log the NEW value.
            Without this, a black mutator storing a white pointer during concurrent
