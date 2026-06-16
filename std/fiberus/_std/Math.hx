@@ -14,13 +14,17 @@ class Math {
 	}
 
 	public static inline function min(a:Float, b:Float):Float {
-		// C fmin() ignores NaN (returns the non-NaN arg), but Haxe requires NaN propagation
-		return untyped __fiberus__("(isnan(", a, ") || isnan(", b, ") ? NAN : fmin(", a, ", ", b, "))");
+		// C fmin() ignores NaN (returns the non-NaN arg), but Haxe requires NaN propagation.
+		// (double) casts: __builtin_isnan rejects non-float args, and a/b may interpolate as an
+		// int (e.g. Math.min(1, x) — the int literal is not promoted in raw __fiberus__).
+		return untyped __fiberus__("(isnan((double)(", a, ")) || isnan((double)(", b, ")) ? NAN : fmin(", a, ", ", b, "))");
 	}
 
 	public static inline function max(a:Float, b:Float):Float {
-		// C fmax() ignores NaN (returns the non-NaN arg), but Haxe requires NaN propagation
-		return untyped __fiberus__("(isnan(", a, ") || isnan(", b, ") ? NAN : fmax(", a, ", ", b, "))");
+		// C fmax() ignores NaN (returns the non-NaN arg), but Haxe requires NaN propagation.
+		// (double) casts: __builtin_isnan rejects non-float args, and a/b may interpolate as an
+		// int (e.g. Math.max(1, x) — the int literal is not promoted in raw __fiberus__).
+		return untyped __fiberus__("(isnan((double)(", a, ")) || isnan((double)(", b, ")) ? NAN : fmax(", a, ", ", b, "))");
 	}
 
 	public static inline function sin(v:Float):Float {
@@ -100,6 +104,8 @@ class Math {
 	}
 
 	public static inline function isNaN(f:Float):Bool {
-		return untyped __fiberus__("isnan(", f, ")");
+		// (double) cast: __builtin_isnan rejects non-float args; f may interpolate as an int
+		// (e.g. Math.isNaN(1)) since the raw __fiberus__ interpolation does not promote it.
+		return untyped __fiberus__("isnan((double)(", f, "))");
 	}
 }
