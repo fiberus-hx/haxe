@@ -5441,7 +5441,13 @@ and convert_call ctx callee args result_tc pos =
   
   | Some FiberusBuiltins.IStdInt ->
       let arg = if arg_exprs = [] then mk_int 0l else List.hd arg_exprs in
-      mk_expr_pos (TCECast (TCInt32, arg)) TCInt32 pos
+      (* Propagate arg's pending_stmts/gc_roots: the arg may carry temp declarations
+         (e.g. Std.int(Date.now().getTime() / 1000.0) — the Date.now()/getTime() temps).
+         Dropping them emitted the cast referencing undeclared temps (_gc_tmpN undeclared).
+         IStdString below already does this. *)
+      let result = mk_expr_pos (TCECast (TCInt32, arg)) TCInt32 pos in
+      { result with pending_stmts = arg.pending_stmts @ result.pending_stmts;
+                    gc_roots = arg.gc_roots + result.gc_roots }
   
   | Some FiberusBuiltins.IStdString ->
       let arg = if arg_exprs = [] then mk_int 0l else List.hd arg_exprs in
