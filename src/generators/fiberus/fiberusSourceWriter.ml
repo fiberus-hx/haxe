@@ -573,7 +573,15 @@ and write_expr_kind (w : writer) (ek : tc_expr_kind) (t : tc_type) : unit =
           if not !first then write w ", ";
           first := false;
           writef w "\"%s\", " (FiberusStrings.escape_string name);
-          write_expr w value
+          (* Parenthesize the value: FIB_ANON_HEAP_N / FIB_ANON_NEW_N are macros, so a
+             value that renders with a top-level comma — e.g. a boxed class-ref
+             FibDynamic compound literal `(FibDynamic){ .type = .., .data = .. }` —
+             would otherwise be split into extra macro args ("passed N+1 arguments,
+             but takes just N"). Parens protect the internal commas; any C expression
+             can be parenthesized. *)
+          write w "(";
+          write_expr w value;
+          write w ")"
         ) fields;
         write w ")"
       end
