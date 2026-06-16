@@ -4736,11 +4736,15 @@ and convert_string_call ctx str_expr args arg_exprs method_name result_tc pos =
     | TCECall (TCTFunc "fib_dynamic_null", []) -> true
     | _ -> false
   in
-  (* Helper to get arg or default (use default if arg is null or missing) *)
+  (* Helper to get arg or default (use default if arg is null or missing).
+     Coerce to TCInt32: these feed runtime builtins (fib_string_substring etc.) whose
+     C params are plain int, but an optional Haxe param (?endIndex:Int) or a Null<Int>
+     arg arrives boxed as FibDynamic. coerce_to_type unboxes FibDynamic->int and is a
+     no-op for a plain int, so the C call gets the int it expects. *)
   let arg_or_int_default idx default =
     if idx < List.length arg_exprs then
       let arg = List.nth arg_exprs idx in
-      if is_null_expr arg then mk_int (Int32.of_int default) else arg
+      if is_null_expr arg then mk_int (Int32.of_int default) else coerce_to_type arg TCInt32
     else mk_int (Int32.of_int default)
   in
   let arg_or_string_default idx default =
@@ -4828,7 +4832,13 @@ and convert_map_call ctx map_expr args arg_exprs kind method_name value_type res
         mk_expr (TCEUnbox (key_expr, TCFibObject)) TCFibObject
       else
         mk_expr (TCECast (TCFibObject, key_expr)) TCFibObject
-    end else key_expr
+    end
+    (* Int/Int64 maps take a plain int key, but a Null<Int> (or Dynamic) key arrives
+       boxed as FibDynamic. coerce_to_type unboxes FibDynamic->int and is a no-op for a
+       plain int, so fib_int_map_*(map, key) gets the int32/int64 it expects. *)
+    else if kind = FiberusBuiltins.MapInt then coerce_to_type key_expr TCInt32
+    else if kind = FiberusBuiltins.MapInt64 then coerce_to_type key_expr TCInt64
+    else key_expr
   in
   
   (* Get value suffix for typed set operations *)
