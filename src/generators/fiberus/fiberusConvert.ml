@@ -4838,6 +4838,11 @@ and convert_map_call ctx map_expr args arg_exprs kind method_name value_type res
        plain int, so fib_int_map_*(map, key) gets the int32/int64 it expects. *)
     else if kind = FiberusBuiltins.MapInt then coerce_to_type key_expr TCInt32
     else if kind = FiberusBuiltins.MapInt64 then coerce_to_type key_expr TCInt64
+    (* String maps take FibString*; a Null<String>/Dynamic key arrives boxed as
+       FibDynamic. coerce_to_type unboxes it (fib_dynamic_coerce_string -- the same
+       FibDynamic->FibString coercion used elsewhere) and is a no-op for a plain
+       FibString*. *)
+    else if kind = FiberusBuiltins.MapString then coerce_to_type key_expr TCFibString
     else key_expr
   in
   
