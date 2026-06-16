@@ -2206,7 +2206,8 @@ let generate com =
 	spr ctx (FiberusSourceWriter.contents w);
 
 	spr ctx "int main(int argc, char** argv) {\n";
-	spr ctx "\t(void)argc; (void)argv;\n";
+	spr ctx "\t/* Capture argv for Sys.args() (stores raw pointers; Array<String> built lazily) */\n";
+	spr ctx "\tfib_sys_set_args(argc, argv);\n";
 	spr ctx "\tvolatile int _gc_stack_base_marker;\n\n";
 	spr ctx "\t/* 1. Initialize GC (data structures only, no allocation yet) */\n";
 	spr ctx "\tgc_init();\n\n";

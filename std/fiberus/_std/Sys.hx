@@ -25,8 +25,18 @@ class Sys {
 	}
 
 	public static function args():Array<String> {
-		if (_args == null)
+		if (_args == null) {
 			_args = [];
+			// argv is captured by main() via fib_sys_set_args (raw pointers); build the
+			// Array<String> lazily here, excluding argv[0] as other Haxe targets do.
+			var n:Int = untyped __fiberus__("fib_sys_argc");
+			var i:Int = 1;
+			while (i < n) {
+				var a:String = untyped __fiberus__("fib_string_new(fib_sys_argv[", i, "])");
+				_args.push(a);
+				i++;
+			}
+		}
 		return _args;
 	}
 
