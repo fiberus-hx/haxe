@@ -1095,7 +1095,7 @@ let wrap_call_with_gc_extraction (make_call : tc_expr list -> tc_expr) (args : t
  * clean up at statement boundaries.
  *)
 (* Frame-aware single extraction *)
-let rec wrap_single_gc_extraction_ctx (ctx : conv_ctx option) (make_final : tc_expr -> tc_expr) (e : tc_expr) : tc_expr =
+let rec wrap_single_gc_extraction_ctx ?(lvalue_result=false) (ctx : conv_ctx option) (make_final : tc_expr -> tc_expr) (e : tc_expr) : tc_expr =
   let in_frame = match ctx with Some c -> c.in_gc_frame | None -> false in
   if in_frame then begin
     (* GCFrame mode: if we need to extract, put it in a frame slot *)
@@ -1125,6 +1125,15 @@ let rec wrap_single_gc_extraction_ctx (ctx : conv_ctx option) (make_final : tc_e
        let final_for_init = { final_expr with pending_stmts = [] } in
        let result_type = final_expr.ctype in
        let result_needs_gc = needs_gc_root_tc result_type in
+       if lvalue_result then
+         (* Caller wants an assignable lvalue (instance-field store target). Root
+            the receiver in the frame slot, but return make_final's result (the
+            field arrow) verbatim. Copying it into a value temp — as the non-lvalue
+            path below does — would make the enclosing store assign the temp instead
+            of obj->field, silently dropping the write while reads still succeed. *)
+         { final_expr with
+           pending_stmts = e.pending_stmts @ [var_decl; frame_assign] @ final_expr.pending_stmts }
+       else
        if result_type = TCVoid then begin
          (* Void results cannot be stored in variables — emit as statement *)
          let call_stmt = TCSExpr final_for_init in
@@ -1159,9 +1168,9 @@ let rec wrap_single_gc_extraction_ctx (ctx : conv_ctx option) (make_final : tc_e
     end
   end else
     (* Legacy mode: delegate to original *)
-    wrap_single_gc_extraction_legacy make_final e
+    wrap_single_gc_extraction_legacy ~lvalue_result make_final e
 
-and wrap_single_gc_extraction_legacy (make_final : tc_expr -> tc_expr) (e : tc_expr) : tc_expr =
+and wrap_single_gc_extraction_legacy ?(lvalue_result=false) (make_final : tc_expr -> tc_expr) (e : tc_expr) : tc_expr =
   (* Use needs_extraction_before_deref to check if we need to root the object
    * before accessing its fields. This catches cases like:
    * - Array element access returning an object (volatile! not rooted)
@@ -1218,6 +1227,14 @@ and wrap_single_gc_extraction_legacy (make_final : tc_expr -> tc_expr) (e : tc_e
      (* Check if result also needs rooting *)
      let result_needs_gc = needs_gc_root_tc result_type in
      
+     if lvalue_result then
+       (* Lvalue store target: keep the receiver rooted (caller pops the single
+          root via the returned gc_roots count) and return the field arrow
+          verbatim, without copying the loaded value into a temp. *)
+       { final_expr with
+         pending_stmts = e.pending_stmts @ [var_decl] @ cleanup_stmts @ [gc_push] @ final_expr.pending_stmts;
+         gc_roots = 1 }
+     else
      if result_type = TCVoid then begin
        (* Void results cannot be stored in variables — emit as statement *)
        let call_stmt = TCSExpr final_for_init in
@@ -2437,7 +2454,17 @@ and convert_binop_expr ctx op e1 e2 result_tc pos =
 
   (* Regular compound assignment *)
   | OpAssignOp inner_op ->
-      let e1_expr = convert_expr ctx e1 in
+      (* For a concrete-storage instance field, build the lvalue with the receiver
+         GC-rooted (see instance_field_arrow_lvalue). convert_expr would, for a
+         volatile receiver, return the loaded *value* in a temp, so the compound
+         assign below would update the temp and drop the write to obj->field. Other
+         lvalue kinds (locals, statics, FibDynamic-storage fields handled above) stay
+         on convert_expr. *)
+      let e1_expr = (match e1.Type.eexpr with
+        | Type.TField (obj, Type.FInstance (c, _, cf))
+          when tc_type_of cf.cf_type <> TCFibDynamic ->
+            instance_field_arrow_lvalue ctx (convert_expr ctx obj) obj.Type.etype c cf pos
+        | _ -> convert_expr ctx e1) in
       let e2_expr = convert_expr ctx e2 in
       let e2_ex = extract_fib_dynamic e2_expr e1_expr.ctype in
       let c_op = convert_binop inner_op in
@@ -3149,6 +3176,33 @@ and mark_anon_heap_alloc (e : tc_expr) : tc_expr =
   | TCEAnonObject (fields, false) -> { e with cexpr = TCEAnonObject (fields, true) }
   | _ -> e
 
+(* Build an assignable arrow lvalue `receiver->field` for an instance field, with
+   the receiver GC-rooted via lvalue_result:true. Returns a true lvalue (NOT a
+   value-extracted temp), so it is a sound store / compound-assign target even when
+   the receiver is volatile (e.g. an anon-field read that lifts its result into a
+   temp). Shared by convert_field_assign and the compound-assign path. *)
+and instance_field_arrow_lvalue ctx obj_expr obj_etype c cf pos =
+  let field_storage_tc = tc_type_of cf.cf_type in
+  let needs_cast = match Type.follow obj_etype with
+    | Type.TInst (obj_class, _) -> obj_class.cl_path <> c.cl_path
+    | _ -> false
+  in
+  wrap_single_gc_extraction_ctx ~lvalue_result:true (Some ctx) (fun safe_obj ->
+    let safe_obj =
+      if safe_obj.ctype = TCFibDynamic then
+        let class_tc = TCFibClass (flat_path c.cl_path) in
+        let obj_ptr = mk_expr (TCECall (TCTFunc "fib_dynamic_to_object", [safe_obj])) TCFibObject in
+        mk_expr (TCECast (class_tc, obj_ptr)) class_tc
+      else safe_obj
+    in
+    if needs_cast then begin
+      let class_name = flat_path c.cl_path in
+      let cast_expr = mk_expr (TCECast (TCFibClass class_name, safe_obj)) (TCFibClass class_name) in
+      mk_expr_pos (TCEArrow (cast_expr, ident cf.cf_name)) field_storage_tc pos
+    end else
+      mk_expr_pos (TCEArrow (safe_obj, ident cf.cf_name)) field_storage_tc pos
+  ) obj_expr
+
 (* Convert field assignment - may need write barrier *)
 and convert_field_assign ctx e1 e2 pos =
   match e1.Type.eexpr with
@@ -3206,32 +3260,14 @@ and convert_field_assign ctx e1 e2 pos =
          storage type rather than unboxing to the Haxe type. *)
       let lhs_expr, effective_lhs_tc = match fa with
         | Type.FInstance (c, _, cf) ->
-            let field_storage_tc = tc_type_of cf.cf_type in
-            if field_storage_tc <> lhs_tc then begin
-              (* Generate raw field access at storage type, without unboxing.
-                 This mirrors convert_expr's FInstance path but stops before coerce_to_type. *)
-              let needs_cast = match Type.follow obj.Type.etype with
-                | Type.TInst (obj_class, _) -> obj_class.cl_path <> c.cl_path
-                | _ -> false
-              in
-              let raw_lhs = wrap_single_gc_extraction_ctx (Some ctx) (fun safe_obj ->
-                let safe_obj =
-                  if safe_obj.ctype = TCFibDynamic then
-                    let class_tc = TCFibClass (flat_path c.cl_path) in
-                    let obj_ptr = mk_expr (TCECall (TCTFunc "fib_dynamic_to_object", [safe_obj])) TCFibObject in
-                    mk_expr (TCECast (class_tc, obj_ptr)) class_tc
-                  else safe_obj
-                in
-                if needs_cast then begin
-                  let class_name = flat_path c.cl_path in
-                  let cast_expr = mk_expr (TCECast (TCFibClass class_name, safe_obj)) (TCFibClass class_name) in
-                  mk_expr_pos (TCEArrow (cast_expr, ident cf.cf_name)) field_storage_tc pos
-                end else
-                  mk_expr_pos (TCEArrow (safe_obj, ident cf.cf_name)) field_storage_tc pos
-              ) obj_expr in
-              raw_lhs, field_storage_tc
-            end else
-              convert_expr ctx e1, lhs_tc
+            (* Store target = a raw field arrow with the receiver GC-rooted, built by
+               instance_field_arrow_lvalue. NOT convert_expr ctx e1: for a volatile
+               receiver (e.g. `s.reg`, an anon-field rvalue) the field-READ path
+               roots the loaded *value* into a temp and returns the temp; using that
+               as the LHS makes the store write the temp, not obj->field — the field
+               silently never updates while reads still succeed. *)
+            (instance_field_arrow_lvalue ctx obj_expr obj.Type.etype c cf pos,
+             tc_type_of cf.cf_type)
         | _ ->
             convert_expr ctx e1, lhs_tc
       in
@@ -3574,28 +3610,35 @@ and convert_array_compound_assign ctx inner_op e1 e2 pos =
 
 (* Ensure expression is a string (for concatenation) *)
 and ensure_string _ctx _orig_expr c_expr =
+  (* Propagate the operand's pending statements / gc-roots onto the conversion
+     result. Without this, when c_expr is a non-trivial expression (e.g. a field
+     read through a volatile receiver that lifts its loaded value into a declared
+     temp), those temp declarations are dropped and the emitted call references an
+     undeclared identifier -> uncompilable C. Mirrors the Std.string path. *)
+  let propagate r = { r with pending_stmts = c_expr.pending_stmts @ r.pending_stmts;
+                              gc_roots = c_expr.gc_roots + r.gc_roots } in
   match c_expr.ctype with
   | TCFibString -> c_expr
   | TCInt32 ->
-      mk_expr (TCECall (TCTFunc "fib_string_from_int", [c_expr])) TCFibString
+      propagate (mk_expr (TCECall (TCTFunc "fib_string_from_int", [c_expr])) TCFibString)
   | TCInt64 ->
-      mk_expr (TCECall (TCTFunc "fib_string_from_int64", [c_expr])) TCFibString
+      propagate (mk_expr (TCECall (TCTFunc "fib_string_from_int64", [c_expr])) TCFibString)
   | TCFloat64 ->
-      mk_expr (TCECall (TCTFunc "fib_string_from_float", [c_expr])) TCFibString
+      propagate (mk_expr (TCECall (TCTFunc "fib_string_from_float", [c_expr])) TCFibString)
   | TCBool ->
       (* Bool to string: use ternary *)
-      mk_expr (TCETernary (c_expr,
+      propagate (mk_expr (TCETernary (c_expr,
         mk_expr (TCEString "true") TCFibString,
-        mk_expr (TCEString "false") TCFibString)) TCFibString
+        mk_expr (TCEString "false") TCFibString)) TCFibString)
   | TCFibDynamic ->
-      mk_expr (TCECall (TCTFunc "fib_dynamic_to_string", [c_expr])) TCFibString
+      propagate (mk_expr (TCECall (TCTFunc "fib_dynamic_to_string", [c_expr])) TCFibString)
   | TCFibClass _ | TCFibObject ->
       (* Object toString via dynamic call *)
-      mk_expr (TCECall (TCTFunc "fib_object_to_string", [mk_expr (TCECast (TCFibObject, c_expr)) TCFibObject])) TCFibString
+      propagate (mk_expr (TCECall (TCTFunc "fib_object_to_string", [mk_expr (TCECast (TCFibObject, c_expr)) TCFibObject])) TCFibString)
   | _ ->
       (* Default: convert to dynamic then to string *)
       let dyn = mk_expr (TCEBox (c_expr, box_kind_of_type c_expr.ctype)) TCFibDynamic in
-      mk_expr (TCECall (TCTFunc "fib_dynamic_to_string", [dyn])) TCFibString
+      propagate (mk_expr (TCECall (TCTFunc "fib_dynamic_to_string", [dyn])) TCFibString)
 
 (* ============================================================================
  * Unary Operation Conversion
