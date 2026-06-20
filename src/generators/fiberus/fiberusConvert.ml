@@ -5500,10 +5500,19 @@ and convert_call ctx callee args result_tc pos =
          (e.g. Std.int(Date.now().getTime() / 1000.0) — the Date.now()/getTime() temps).
          Dropping them emitted the cast referencing undeclared temps (_gc_tmpN undeclared).
          IStdString below already does this. *)
-      let result = mk_expr_pos (TCECast (TCInt32, arg)) TCInt32 pos in
+      let result = match arg.ctype with
+        | TCFibDynamic ->
+            (* A FibDynamic is an aggregate (tagged union); `(int32_t)dyn` is an
+               invalid aggregate->int cast in C. fib_dynamic_to_int is tag-aware and
+               truncates FIB_TYPE_FLOAT -> int (matching Std.int's Float->Int
+               semantics), passing Int/Int64/Bool through. *)
+            mk_expr_pos (TCECall (TCTFunc "fib_dynamic_to_int", [arg])) TCInt32 pos
+        | _ ->
+            mk_expr_pos (TCECast (TCInt32, arg)) TCInt32 pos
+      in
       { result with pending_stmts = arg.pending_stmts @ result.pending_stmts;
                     gc_roots = arg.gc_roots + result.gc_roots }
-  
+
   | Some FiberusBuiltins.IStdString ->
       let arg = if arg_exprs = [] then mk_int 0l else List.hd arg_exprs in
       let arg_pending = arg.pending_stmts in
