@@ -1957,6 +1957,13 @@ let rec convert_expr (ctx : conv_ctx) (e : texpr) : tc_expr =
         gc_frame_rooted_vars = frame_rooted_vars;
         func_gc_root_count = 0;
         gc_local_count = 0;  (* Reset: closure has its own temp root scope *)
+        (* A closure compiles to a SEPARATE C function: its return/break/continue
+           must only pop FIB_TRY frames opened *within* the closure, not the
+           enclosing function's. Without resetting these, the closure's return
+           emits fib_exc_pop() for the caller's active try, popping the caller's
+           handler at runtime -> a later throw/rethrow escapes the catch. *)
+        try_depth = 0;
+        try_depth_at_loop = 0;
       } in
       let body_stmts = convert_stmt body_ctx f.tf_expr in
       let body_stmts = mark_volatile_for_try body_stmts in
@@ -5101,6 +5108,10 @@ and extract_fiber_closure ctx arg =
         func_gc_root_count = 0;
         gc_local_count = 0;  (* Reset: spawn closure has its own temp root scope *)
         in_fiber_spawn = true;
+        (* Separate C function — see the regular-closure case: reset try-frame depth
+           so the closure's return only pops its own FIB_TRY frames. *)
+        try_depth = 0;
+        try_depth_at_loop = 0;
       } in
       let body_stmts = convert_stmt body_ctx f.tf_expr in
       let body_stmts = mark_volatile_for_try body_stmts in
