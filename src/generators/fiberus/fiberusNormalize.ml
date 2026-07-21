@@ -264,7 +264,16 @@ and norm_children (e0 : tc_expr) : tc_stmt list * tc_expr =
   | TCEBinop (op, a, b) ->
       let (pa, a') = norm_operand a in
       let (pb, b') = norm_operand b in
-      (pa @ pb, rebuild (TCEBinop (op, a', b')))
+      (* Same C operand-evaluation-order hazard as call argument lists (see
+       * serialize_args): a managed slot read compiled beside a call-containing
+       * sibling operand can be loaded BEFORE the sibling's safepoint runs a
+       * collection -> stale pointer (2026-07-21: fib_string_concat/_gc-read
+       * beside an Int-returning call read a swept large string). Managed
+       * call-containing operands are already slot-lifted by norm_operand;
+       * serialize_args lifts the remaining (non-managed) ones. *)
+      (match serialize_args (pa @ pb, [a'; b']) with
+       | (p, [a''; b'']) -> (p, rebuild (TCEBinop (op, a'', b'')))
+       | _ -> (pa @ pb, rebuild (TCEBinop (op, a', b'))))
   (* Unop operand is never a managed value (and inc/dec need an lvalue): only
    * normalize inside it, never lift it. *)
   | TCEUnop (op, sub) -> let (p, s') = norm_children sub in (p, rebuild (TCEUnop (op, s')))
@@ -333,12 +342,21 @@ and norm_children (e0 : tc_expr) : tc_stmt list * tc_expr =
   | TCEArrayGet acc ->
       let (pa, arr') = norm_operand acc.arr in
       let (pi, idx') = norm_operand acc.idx in
-      (pa @ pi, rebuild (TCEArrayGet { acc with arr = arr'; idx = idx' }))
+      (* arr[call()] emits fib_array_get(<managed arr read>, <call>) — same
+       * unsequenced-operand hazard as TCEBinop above. *)
+      (match serialize_args (pa @ pi, [arr'; idx']) with
+       | (p, [arr''; idx'']) -> (p, rebuild (TCEArrayGet { acc with arr = arr''; idx = idx'' }))
+       | _ -> (pa @ pi, rebuild (TCEArrayGet { acc with arr = arr'; idx = idx' })))
   | TCEArraySet (acc, v) ->
       let (pa, arr') = norm_operand acc.arr in
       let (pi, idx') = norm_operand acc.idx in
       let (pv, v') = norm_operand v in
-      (pa @ pi @ pv, rebuild (TCEArraySet ({ acc with arr = arr'; idx = idx' }, v')))
+      (* arr[i] = call() emits fib_array_set(<managed arr read>, i, <call>) —
+       * the array-receiver variant of the TCEAssign managed-receiver fix. *)
+      (match serialize_args (pa @ pi @ pv, [arr'; idx'; v']) with
+       | (p, [arr''; idx''; v'']) ->
+           (p, rebuild (TCEArraySet ({ acc with arr = arr''; idx = idx'' }, v'')))
+       | _ -> (pa @ pi @ pv, rebuild (TCEArraySet ({ acc with arr = arr'; idx = idx' }, v'))))
   | TCEArrayDecl (es, t) ->
       (* Elements materialize as fib_array_from_values(...) arguments — same C
        * evaluation-order hazard as call args. *)
@@ -373,16 +391,25 @@ and norm_children (e0 : tc_expr) : tc_stmt list * tc_expr =
       let fields'' = List.map2 (fun (n, _) v -> (n, v)) fields' vals' in
       (p, rebuild (TCEAnonObject (fields'', heap)))
 
-  (* Strings. *)
+  (* Strings. All three emit ONE C call with both operands — same unsequenced
+   * operand hazard as TCEBinop above (2026-07-21: `<managed> + <Int call>`
+   * concats read swept large strings under burst; the Int-returning call is
+   * not slot-lifted by norm_operand, so it stayed inline). *)
   | TCEStringConcat (a, b) ->
       let (pa, a') = norm_operand a in let (pb, b') = norm_operand b in
-      (pa @ pb, rebuild (TCEStringConcat (a', b')))
+      (match serialize_args (pa @ pb, [a'; b']) with
+       | (p, [a''; b'']) -> (p, rebuild (TCEStringConcat (a'', b'')))
+       | _ -> (pa @ pb, rebuild (TCEStringConcat (a', b'))))
   | TCEStringEq (a, b) ->
       let (pa, a') = norm_operand a in let (pb, b') = norm_operand b in
-      (pa @ pb, rebuild (TCEStringEq (a', b')))
+      (match serialize_args (pa @ pb, [a'; b']) with
+       | (p, [a''; b'']) -> (p, rebuild (TCEStringEq (a'', b'')))
+       | _ -> (pa @ pb, rebuild (TCEStringEq (a', b'))))
   | TCEStringCompare (a, b) ->
       let (pa, a') = norm_operand a in let (pb, b') = norm_operand b in
-      (pa @ pb, rebuild (TCEStringCompare (a', b')))
+      (match serialize_args (pa @ pb, [a'; b']) with
+       | (p, [a''; b'']) -> (p, rebuild (TCEStringCompare (a'', b'')))
+       | _ -> (pa @ pb, rebuild (TCEStringCompare (a', b'))))
   | TCEStringLength sub -> let (p, s') = norm_operand sub in (p, rebuild (TCEStringLength s'))
 
   (* Block / statement-expression: normalize its statements; the result expr's

@@ -1967,13 +1967,15 @@ let rec convert_expr (ctx : conv_ctx) (e : texpr) : tc_expr =
       } in
       let body_stmts = convert_stmt body_ctx f.tf_expr in
       let body_stmts = mark_volatile_for_try body_stmts in
-      (* Liveness-at-safepoint GC rooting (FIBERUS_GCROOT_V2).  Same pass as in
-         convert_class_method, applied to closure bodies (see hook there for
-         design notes). *)
+      (* ANF normalization (arg/operand safepoint serialization) runs
+         UNCONDITIONALLY — it closes the C evaluation-order UAF class
+         (task#30 + 2026-07-21 operand variants) that V1 codegen is exposed
+         to. Managed lifts land in _gc slots emitted by the pass itself.
+         Liveness-at-safepoint rooting (FIBERUS_GCROOT_V2) stays gated. *)
       let body_stmts =
+        let (normd, lifted) = FiberusNormalize.run body_ctx.gc_frame_name body_stmts in
+        List.iter (fun (n, t) -> gc_frame_add_slot body_ctx n t) lifted;
         if !FiberusGcRoot.enabled then begin
-          let (normd, lifted) = FiberusNormalize.run body_ctx.gc_frame_name body_stmts in
-          List.iter (fun (n, t) -> gc_frame_add_slot body_ctx n t) lifted;
           let params_for_liveness =
             ("_closure", TCFibClosure) ::
             List.map (fun (a : tc_func_arg) -> (a.fa_name, a.fa_type)) args @
@@ -1984,7 +1986,7 @@ let rec convert_expr (ctx : conv_ctx) (e : texpr) : tc_expr =
             ~rooted_vars:body_ctx.gc_frame_rooted_vars
             ~add_slot:(fun n t -> gc_frame_add_slot body_ctx n t)
             params_for_liveness normd
-        end else body_stmts in
+        end else normd in
       (* For non-GC enum params with defaults, emit null-sentinel substitution.
          These are value-type params not tracked in the GC frame but need
          their default applied when the caller passes the null sentinel. *)
@@ -5115,13 +5117,12 @@ and extract_fiber_closure ctx arg =
       } in
       let body_stmts = convert_stmt body_ctx f.tf_expr in
       let body_stmts = mark_volatile_for_try body_stmts in
-      (* Liveness-at-safepoint GC rooting (FIBERUS_GCROOT_V2).  Same hook as in
-         the regular closure path; the fiber-spawn closure has the same shadow
-         stack / safepoint structure. *)
+      (* ANF normalization runs UNCONDITIONALLY (see the regular-closure hook);
+         liveness-at-safepoint rooting (FIBERUS_GCROOT_V2) stays gated. *)
       let body_stmts =
+        let (normd, lifted) = FiberusNormalize.run body_ctx.gc_frame_name body_stmts in
+        List.iter (fun (n, t) -> gc_frame_add_slot body_ctx n t) lifted;
         if !FiberusGcRoot.enabled then begin
-          let (normd, lifted) = FiberusNormalize.run body_ctx.gc_frame_name body_stmts in
-          List.iter (fun (n, t) -> gc_frame_add_slot body_ctx n t) lifted;
           let params_for_liveness =
             ("_closure", TCFibClosure) ::
             List.map (fun (a : tc_func_arg) -> (a.fa_name, a.fa_type)) args @
@@ -5132,7 +5133,7 @@ and extract_fiber_closure ctx arg =
             ~rooted_vars:body_ctx.gc_frame_rooted_vars
             ~add_slot:(fun n t -> gc_frame_add_slot body_ctx n t)
             params_for_liveness normd
-        end else body_stmts in
+        end else normd in
       (* Build prologue *)
       let prologue = ref [TCSGCCtx] in
       let frame_info = gc_frame_build_info_with_inits body_ctx !param_inits in
@@ -7723,9 +7724,11 @@ let convert_class_method ctx name (func : tfunc) is_static class_name =
                  rewrites + slot publishes (closes the bare-local class that
                  the FRAME_GAP detector reports). *)
   let body_stmts =
+    (* ANF normalization runs UNCONDITIONALLY (task#30 + operand-order UAF
+       class); liveness rooting (FIBERUS_GCROOT_V2) stays gated. *)
+    let (normd, slots) = FiberusNormalize.run body_ctx.gc_frame_name body_stmts in
+    List.iter (fun (n, t) -> gc_frame_add_slot body_ctx n t) slots;
     if !FiberusGcRoot.enabled then begin
-      let (normd, slots) = FiberusNormalize.run body_ctx.gc_frame_name body_stmts in
-      List.iter (fun (n, t) -> gc_frame_add_slot body_ctx n t) slots;
       let params_for_liveness =
         List.map (fun (a : tc_func_arg) -> (a.fa_name, a.fa_type)) fd_args
       in
@@ -7734,7 +7737,7 @@ let convert_class_method ctx name (func : tfunc) is_static class_name =
         ~rooted_vars:body_ctx.gc_frame_rooted_vars
         ~add_slot:(fun n t -> gc_frame_add_slot body_ctx n t)
         params_for_liveness normd
-    end else body_stmts in
+    end else normd in
   (* For non-GC enum params with defaults, emit null-sentinel substitution.
      These are value-type params not tracked in the GC frame but need
      their default applied when the caller passes the null sentinel. *)
@@ -7981,9 +7984,13 @@ let convert_constructor ctx (c : tclass) =
                same two passes here so ctor bodies get ANF lifting + liveness-at-
                safepoint rooting, identical to methods. *)
             let init_body_stmts =
+              (* ANF normalization runs UNCONDITIONALLY on ctor bodies too —
+                 the sequential field-init pattern (`_wb_0 = alloc(); _wb_1 =
+                 alloc(); ...`) holds earlier values in plain C locals across
+                 later allocating calls, the exact stale-store hazard. *)
+              let (normd, slots) = FiberusNormalize.run init_body_ctx.gc_frame_name init_body_stmts in
+              List.iter (fun (n, t) -> gc_frame_add_slot init_body_ctx n t) slots;
               if !FiberusGcRoot.enabled then begin
-                let (normd, slots) = FiberusNormalize.run init_body_ctx.gc_frame_name init_body_stmts in
-                List.iter (fun (n, t) -> gc_frame_add_slot init_body_ctx n t) slots;
                 let params_for_liveness =
                   List.map (fun (a : tc_func_arg) -> (a.fa_name, a.fa_type))
                     ({ fa_name = "this"; fa_type = this_tc } :: tc_args)
@@ -7993,7 +8000,7 @@ let convert_constructor ctx (c : tclass) =
                   ~rooted_vars:init_body_ctx.gc_frame_rooted_vars
                   ~add_slot:(fun n t -> gc_frame_add_slot init_body_ctx n t)
                   params_for_liveness normd
-              end else init_body_stmts in
+              end else normd in
             ctx.closures <- init_body_ctx.closures @ ctx.closures;
             ctx.closure_counter <- init_body_ctx.closure_counter;
             ctx.spawn_counter <- init_body_ctx.spawn_counter;
