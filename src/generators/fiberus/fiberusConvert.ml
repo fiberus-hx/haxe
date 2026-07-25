@@ -1727,6 +1727,17 @@ let rec convert_expr (ctx : conv_ctx) (e : texpr) : tc_expr =
               if e.pending_stmts <> [] then { b with pending_stmts = e.pending_stmts; gc_roots = e.gc_roots } else b
           in
           (boxd then_expr_raw, boxd else_expr_raw, TCFibDynamic)
+        else if then_tc = TCFibDynamic && else_tc = TCFibDynamic && tc <> TCFibDynamic && tc <> TCVoid then
+          (* Both branches FibDynamic but the if-expression's Haxe type is concrete
+             (e.g. `obj.items = if (c) parseDyn(v) else v` with items:Array<Dynamic>).
+             Without coercion the ternary node gets LABELED with the concrete type while
+             its C value stays FibDynamic -> "incompatible types" C error at the consumer
+             (e.g. the write-barrier temp init in a field assignment). Unbox each branch
+             to the target; result_tc comes from the coerced expr because coerce_to_type
+             may downgrade a specialized array target to generic. *)
+          let then_c = coerce_to_type then_expr_raw tc in
+          let else_c = coerce_to_type else_expr_raw tc in
+          (then_c, else_c, then_c.ctype)
         else
           (then_expr_raw, else_expr_raw, tc)
       in
