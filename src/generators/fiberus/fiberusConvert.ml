@@ -1428,8 +1428,17 @@ let rec convert_expr (ctx : conv_ctx) (e : texpr) : tc_expr =
       (* Build the instanceof check statements based on target module_type.
          We emit: if (val != null && !instanceof(val, Target)) throw "Class cast error".
          Only for non-extern classes and interfaces -- other targets fall through. *)
+      (* Extern Map classes are backed by real runtime FibClass metadata
+         (object.c sentinels), so they are instanceof-checkable exactly like
+         non-extern classes. Without this, cast(anonFromJson, StringMap) skips
+         the check, silently reinterprets, and the first native map op faults.
+         Keep the list in sync with the Std.isOfType special case. *)
+      let is_runtime_backed_extern c = match c.cl_path with
+        | (["haxe";"ds"], ("IntMap" | "StringMap" | "ObjectMap" | "Int64Map" | "WeakMap")) -> true
+        | _ -> false
+      in
       let check_stmts = match mt with
-        | TClassDecl c when not (has_class_flag c CExtern) ->
+        | TClassDecl c when not (has_class_flag c CExtern) || is_runtime_backed_extern c ->
             let target_class = flat_path c.cl_path in
             (* Build the instanceof check expression based on the value's C type *)
             let instanceof_check = match safe_inner.ctype with
