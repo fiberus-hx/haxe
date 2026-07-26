@@ -1982,7 +1982,17 @@ let generate com =
 	(* Liveness-at-safepoint GC rooting (plan: serialized-strolling-truffle.md).
 	   Set once here at the real codegen entry — FiberusContext.create is unused
 	   by this generator, so the flag must live where `com` actually flows. *)
-	FiberusGcRoot.enabled := Gctx.raw_defined com "FIBERUS_GCROOT_V2";
+	(* Liveness-at-safepoint rooting (V2) is the DEFAULT since 2026-07-22 —
+	   opt-in safety was the root cause of the 2026-07-21 prod UAF (the arg-order
+	   fix sat behind FIBERUS_GCROOT_V2 for five weeks while every app built
+	   without it). -D FIBERUS_GCROOT_OFF opts a build back into V1
+	   root-everything; FIBERUS_GCROOT_V2 remains accepted as a no-op. *)
+	FiberusGcRoot.enabled := not (Gctx.raw_defined com "FIBERUS_GCROOT_OFF");
+	(* Compile-time completeness check: re-runs liveness after the rewrite and
+	   fails the build if a managed name is still live-across-unslotted.
+	   Measured at +16ms (~0.02%) on the full alexandria build — default ON,
+	   fail-closed. -D FIBERUS_GCROOT_NOASSERT opts out. *)
+	FiberusGcRoot.debug_assertions := not (Gctx.raw_defined com "FIBERUS_GCROOT_NOASSERT");
 	let ctx = {
 		com = com;
 		buf = Buffer.create 16000;

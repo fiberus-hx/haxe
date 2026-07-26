@@ -58,7 +58,15 @@ let rec use_expr (acc : StringSet.t) (e : tc_expr) : StringSet.t =
   | TCEBool _ | TCENull | TCEThis | TCESizeOf _
   | TCEStatic _ | TCEEnumConst _ | TCERaw _
   | TCEAllocCtx _ | TCEStackAlloc _ -> acc
-  | TCEClosureCreate _ -> acc
+  | TCEClosureCreate cc ->
+      (* Captures are pre-rendered C expressions; a bare-identifier capture IS
+       * a read of that local at the creation site. Without counting it, a
+       * local whose only remaining use is being captured is never live-across
+       * → never slotted → the closure captures a stale (moved) pointer
+       * (2026-07-22 V2 root-cause: unhealed captures under burst). Non-bare
+       * capture_exprs ("_gc.x", literals) don't match is_managed and fall out. *)
+      List.fold_left (fun a (cap_expr, _vn, _t) -> add_use a cap_expr)
+        acc cc.cc_captures
   | TCEAlloc (_, None) -> acc
   | TCEAlloc (_, Some sz) -> use_expr acc sz
   | TCEField (sub, _) | TCEArrow (sub, _) | TCEDot (sub, _) ->
@@ -315,7 +323,13 @@ and transfer_stmt (s : tc_stmt) (live_out : StringSet.t) : StringSet.t =
         | None -> live_out
       in
       let merged = StringSet.union live_then live_else in
-      StringSet.union (use_expr StringSet.empty c) merged
+      let result = StringSet.union (use_expr StringSet.empty c) merged in
+      (* Condition-embedded calls are safepoints; stmt_is_safepoint never sees
+       * compound statements, so record here or a name live ONLY across the
+       * condition call is never slotted (2026-07-22 V2 gap). Over-approximate
+       * with everything live at the condition point — sound. *)
+      if expr_contains_call c then record_live_across result;
+      result
   | TCSWhile (c, body, _) ->
       (* Fixpoint: body may flow back to itself.  Monotone over finite name
        * set; ~2 iterations suffice. *)
@@ -326,7 +340,11 @@ and transfer_stmt (s : tc_stmt) (live_out : StringSet.t) : StringSet.t =
       in
       let l1 = iterate live_out in
       let l2 = iterate (StringSet.union l1 live_out) in
-      StringSet.union l2 live_out
+      let result = StringSet.union l2 live_out in
+      (* The condition call re-runs every iteration: everything live at the
+       * loop head crosses it (see TCSIf note). *)
+      if expr_contains_call c then record_live_across result;
+      result
   | TCSFor (init, condo, incro, body) ->
       let cond_use = match condo with
         | Some e -> use_expr StringSet.empty e
@@ -348,7 +366,18 @@ and transfer_stmt (s : tc_stmt) (live_out : StringSet.t) : StringSet.t =
         | TCForExpr (Some e) -> use_expr StringSet.empty e
         | _ -> StringSet.empty
       in
-      StringSet.union init_use (StringSet.union l2 live_out)
+      let result = StringSet.union init_use (StringSet.union l2 live_out) in
+      (* init/cond/incr calls are safepoints outside any safepoint STATEMENT
+       * (see TCSIf note). *)
+      let init_has_call = match init with
+        | TCForVar { vd_init = Some e; _ } -> expr_contains_call e
+        | TCForExpr (Some e) -> expr_contains_call e
+        | _ -> false
+      in
+      let cond_has_call = match condo with Some e -> expr_contains_call e | None -> false in
+      let incr_has_call = match incro with Some e -> expr_contains_call e | None -> false in
+      if init_has_call || cond_has_call || incr_has_call then record_live_across result;
+      result
   | TCSSwitch sw ->
       let scrut = use_expr StringSet.empty sw.sw_expr in
       let arms = List.fold_left (fun acc (_, body) ->
@@ -358,7 +387,10 @@ and transfer_stmt (s : tc_stmt) (live_out : StringSet.t) : StringSet.t =
         | Some b -> transfer_list b live_out
         | None -> live_out
       in
-      StringSet.union scrut (StringSet.union arms dflt)
+      let result = StringSet.union scrut (StringSet.union arms dflt) in
+      (* Scrutinee-embedded calls are safepoints (see TCSIf note). *)
+      if expr_contains_call sw.sw_expr then record_live_across result;
+      result
   | TCSTry t ->
       (* Conservatively: a catch may resume at any safepoint in try_body, so
        * treat the catch's live_in as flowing back into try_body's live_out. *)
@@ -368,12 +400,40 @@ and transfer_stmt (s : tc_stmt) (live_out : StringSet.t) : StringSet.t =
       let body_out = StringSet.union live_out catch_live in
       transfer_list t.try_body body_out
 
+(* Does the body contain a TCSGoto anywhere? (break/continue inside try emit
+ * gotos — fiberusConvert.ml:4028/7471). *)
+let rec stmts_have_goto (stmts : tc_stmt list) : bool =
+  List.exists stmt_has_goto stmts
+and stmt_has_goto (s : tc_stmt) : bool =
+  match s with
+  | TCSGoto _ -> true
+  | TCSBlock b -> stmts_have_goto b
+  | TCSIf (_, t, eo) ->
+      stmts_have_goto t || (match eo with Some b -> stmts_have_goto b | None -> false)
+  | TCSWhile (_, b, _) -> stmts_have_goto b
+  | TCSFor (_, _, _, b) -> stmts_have_goto b
+  | TCSSwitch sw ->
+      List.exists (fun (_, b) -> stmts_have_goto b) sw.sw_cases
+      || (match sw.sw_default with Some b -> stmts_have_goto b | None -> false)
+  | TCSTry t ->
+      stmts_have_goto t.try_body
+      || List.exists (fun c -> stmts_have_goto c.catch_body) t.try_catches
+  | TCSForceMature inner -> stmt_has_goto inner
+  | _ -> false
+
 (* Public entry: returns the set of MANAGED names that are live across any
  * safepoint in the body.  Caller is responsible for populating managed_types
  * via [register_all_managed] BEFORE calling. *)
 let analyze (stmts : tc_stmt list) : StringSet.t =
   live_across := StringSet.empty;
   let _ = transfer_list stmts StringSet.empty in
+  (* Goto fallback, as documented in the header: the backward analysis models
+   * goto as fall-through, which UNDER-approximates liveness at the jump (names
+   * live at the label may be missed). Rare (break/continue inside try), so be
+   * maximally conservative: root every registered managed name — V1-equivalent
+   * behavior for just these functions. Previously documented but NOT
+   * implemented (2026-07-22 V2 gap). *)
+  if stmts_have_goto stmts then record_live_across (all_managed_in stmts);
   !live_across
 
 (* Walk stmts to register every TCSVar's name+type into managed_types.  Caller

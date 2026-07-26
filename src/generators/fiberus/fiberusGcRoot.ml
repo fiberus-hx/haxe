@@ -56,7 +56,19 @@ let rec rewrite_expr (frame : string) (to_rewrite : SS.t) (e : tc_expr) : tc_exp
     | TCELocal _ | TCEInt _ | TCEInt64 _ | TCEFloat _ | TCEString _ | TCERawString _
     | TCEBool _ | TCENull | TCEThis | TCESizeOf _
     | TCEStatic _ | TCEEnumConst _ | TCERaw _
-    | TCEAllocCtx _ | TCEStackAlloc _ | TCEClosureCreate _ -> e.cexpr
+    | TCEAllocCtx _ | TCEStackAlloc _ -> e.cexpr
+    | TCEClosureCreate cc ->
+        (* Captures are pre-rendered C strings (may already be "_gc.x" when
+         * convert-time rooting baked them). A bare-identifier capture of a
+         * name we just slotted must read the SLOT, not the bare local — the
+         * local is not healed across safepoints between its last def and the
+         * closure creation (2026-07-22 V2 stale-capture fix; pairs with the
+         * liveness use_expr change that makes such captures count as uses). *)
+        TCEClosureCreate { cc with cc_captures =
+          List.map (fun (cap, vn, t) ->
+            if SS.mem cap to_rewrite then (frame ^ "." ^ cap, vn, t)
+            else (cap, vn, t)
+          ) cc.cc_captures }
     | TCEAlloc (n, None) -> TCEAlloc (n, None)
     | TCEAlloc (n, Some sz) -> TCEAlloc (n, Some (r sz))
     | TCEField (s, f) -> TCEField (r s, f)
@@ -225,6 +237,24 @@ and expand_stmt (frame : string) (to_rewrite : SS.t) (s : tc_stmt) : tc_stmt lis
   | TCSExpr ({ cexpr = TCEAssign ({ cexpr = TCELocal n; ctype = t; _ }, _); _ })
       when SS.mem n to_rewrite ->
       [s'; make_publish n t]
+  | TCSFor (TCForVar vd, _, _, _) when SS.mem vd.vd_name to_rewrite && vd.vd_init <> None ->
+      (* A for-init def is NOT a statement, so the TCSVar publish above never
+       * fires for it: reads (rewritten to _gc.name) would see a stale slot
+       * forever (2026-07-22 V2 gap). Hoist the decl+publish before the loop;
+       * names are unique so the widened C scope is harmless. *)
+      (match s' with
+       | TCSFor (TCForVar vd', condo', incro', body') ->
+           [TCSVar vd'; make_publish vd.vd_name vd.vd_type;
+            TCSFor (TCForExpr None, condo', incro', body')]
+       | other -> [other])
+  | TCSFor (TCForExpr (Some { cexpr = TCEAssign ({ cexpr = TCELocal n; ctype = t; _ }, _); _ }), _, _, _)
+      when SS.mem n to_rewrite ->
+      (* Same for an assignment-form init. *)
+      (match s' with
+       | TCSFor (TCForExpr (Some init_e), condo', incro', body') ->
+           [TCSExpr init_e; make_publish n t;
+            TCSFor (TCForExpr None, condo', incro', body')]
+       | other -> [other])
   | _ -> [s']
 
 (* ------------------------------------------------------------------ *)
