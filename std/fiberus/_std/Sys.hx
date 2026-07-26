@@ -149,7 +149,9 @@ class Sys {
 	}
 
 	public static function time():Float {
-		return untyped __fiberus__("(double)time(NULL)");
+		// clock_gettime, not time(NULL): callers (haxe.Timer.stamp routes here)
+		// need sub-second resolution; time(NULL) truncates to whole seconds.
+		return untyped __fiberus__("({ struct timespec _ts; clock_gettime(CLOCK_REALTIME, &_ts); (double)_ts.tv_sec + (double)_ts.tv_nsec / 1e9; })");
 	}
 }
 
