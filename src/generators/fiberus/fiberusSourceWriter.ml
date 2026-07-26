@@ -787,22 +787,40 @@ and write_stmt (w : writer) (s : tc_stmt) : unit =
       | _ -> ());
       newline w
   | TCSWhile (cond, body, is_do_while) ->
+      (* A condition with pending statements (lifted temps, e.g. materialized
+       * call arguments) must re-evaluate them on EVERY iteration. Emitting
+       * them before the loop evaluates the condition exactly once — the
+       * while(call()) hoist miscompile — and for do-while placed statements
+       * between '}' and 'while', which is not valid C. Wrap pending stmts +
+       * condition in a GNU statement expression so they run on each test;
+       * this also preserves break/continue semantics for both loop forms.
+       * (Runtime C is GCC/Clang-only, statement expressions are available.) *)
+      let write_cond () =
+        if cond.pending_stmts = [] then write_expr w cond
+        else begin
+          write w "({";
+          newline w;
+          indent w;
+          List.iter (write_stmt w) cond.pending_stmts;
+          write_expr w cond;
+          write w ";";
+          newline w;
+          dedent w;
+          write w "})"
+        end
+      in
       if is_do_while then begin
         write w "do ";
         with_block w (fun () ->
           List.iter (write_stmt w) body
         );
-        (* Emit pending statements from condition - rare but possible *)
-        emit_pending_stmts w cond;
         write w " while (";
-        write_expr w cond;
+        write_cond ();
         write w ");";
         newline w
       end else begin
-        (* Emit pending statements from condition - rare but possible *)
-        emit_pending_stmts w cond;
         write w "while (";
-        write_expr w cond;
+        write_cond ();
         write w ") ";
         with_block w (fun () ->
           List.iter (write_stmt w) body
