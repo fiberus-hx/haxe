@@ -1280,6 +1280,7 @@ let gen_header ctx com =
 	spr ctx "#include <setjmp.h>\n";
 	spr ctx "#include <unistd.h>\n";
 	spr ctx "#include <dirent.h>\n";
+	spr ctx "#include <time.h>\n";
 	spr ctx "#include <math.h>\n";
 	spr ctx "#include \"fiber.h\"\n";
 	spr ctx "#include \"scheduler.h\"\n";
