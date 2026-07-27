@@ -136,8 +136,18 @@ class FD {
      */
     public static function accept(fd:Int):AcceptResult {
         var result = new AcceptResult(-1, "", 0);
+        // Injected C discipline (task#35, core 582871): materialize the host
+        // string into a C temp BEFORE the receiver store. `result->host =
+        // fib_string_new(...)` lets gcc load the receiver slot before the
+        // allocating call (unsequenced); the alloc can trigger a minor that
+        // moves `result` -> store into from-space (SIGSEGV in acceptLoop at
+        // high heap). The temp forces the receiver re-read AFTER the alloc.
+        // Also emit the write barrier + SATB log the codegen emits for every
+        // pointer-field store: `result` may have been promoted MATURE during
+        // fib_io_accept's suspension, and a barrier-less mature->young store
+        // strands the young host string (reaped at the next minor).
         untyped __fiberus__("{ FibAddrInfo addr = {0}; int r = fib_io_accept(", fd, ", &addr); ",
-            result, "->fd = r; if (r >= 0) { ", result, "->host = fib_string_new(addr.host); ", result, "->port = addr.port; } }");
+            result, "->fd = r; if (r >= 0) { FibString* _h = fib_string_new(addr.host); FIBRIX_SATB_LOG(_h); FIBRIX_WRITE_BARRIER(", result, ", _h); ", result, "->host = _h; ", result, "->port = addr.port; } }");
         return result;
     }
     
@@ -170,8 +180,9 @@ class FD {
      */
     public static function recvfrom(fd:Int, buffer:haxe.io.Bytes, offset:Int, length:Int, flags:Int):RecvFromResult {
         var result = new RecvFromResult(0, "", 0);
+        // Same injected-C discipline as accept(): temp + barrier (see there).
         untyped __fiberus__("{ FibAddrInfo addr = {0}; ssize_t r = fib_io_recvfrom_managed(", fd, ", ", buffer, "->b, ", offset, ", ", length, ", ", flags, ", &addr); ",
-            result, "->bytesRead = (int32_t)r; ", result, "->host = fib_string_new(addr.host); ", result, "->port = addr.port; }");
+            result, "->bytesRead = (int32_t)r; { FibString* _h = fib_string_new(addr.host); FIBRIX_SATB_LOG(_h); FIBRIX_WRITE_BARRIER(", result, ", _h); ", result, "->host = _h; ", result, "->port = addr.port; } }");
         return result;
     }
     
@@ -221,8 +232,9 @@ class FD {
      */
     public static function getpeername(fd:Int):PeerInfo {
         var result = new PeerInfo("", 0);
+        // Same injected-C discipline as accept(): temp + barrier (see there).
         untyped __fiberus__("{ FibAddrInfo addr = {0}; fib_io_getpeername(", fd, ", &addr); ",
-            result, "->host = fib_string_new(addr.host); ", result, "->port = addr.port; }");
+            "{ FibString* _h = fib_string_new(addr.host); FIBRIX_SATB_LOG(_h); FIBRIX_WRITE_BARRIER(", result, ", _h); ", result, "->host = _h; ", result, "->port = addr.port; } }");
         return result;
     }
     
@@ -231,8 +243,9 @@ class FD {
      */
     public static function getsockname(fd:Int):PeerInfo {
         var result = new PeerInfo("", 0);
+        // Same injected-C discipline as accept(): temp + barrier (see there).
         untyped __fiberus__("{ FibAddrInfo addr = {0}; fib_io_getsockname(", fd, ", &addr); ",
-            result, "->host = fib_string_new(addr.host); ", result, "->port = addr.port; }");
+            "{ FibString* _h = fib_string_new(addr.host); FIBRIX_SATB_LOG(_h); FIBRIX_WRITE_BARRIER(", result, ", _h); ", result, "->host = _h; ", result, "->port = addr.port; } }");
         return result;
     }
 }
