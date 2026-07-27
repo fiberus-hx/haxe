@@ -211,6 +211,10 @@ let extract_param_field_mapping (f : tfunc) : (int * string) list =
   find_mapping f.tf_expr;
   !mappings
 
+(* -D FIBERUS_YOUNG_ESCAPE: relax the this-alias transitive-sharing sink below.
+ * Set once from the define in genfiberus.ml (same pattern as FiberusGcRoot.enabled). *)
+let young_escape = ref false
+
 (* ============================================================================
  * Fiber-Capture Analysis: Mature Allocation for Cross-Thread Safety
  * ============================================================================
@@ -325,9 +329,29 @@ let analyze_fiber_captures (f : tfunc) : (int, unit) Hashtbl.t * bool =
         Type.iter scan e
 
     (* Detect transitive sharing: method call on an already-shared variable.
-       Any alloc_var argument becomes mature too (e.g., pool.send(newObj)). *)
+       Any alloc_var argument becomes mature too (e.g., pool.send(newObj)).
+
+       Under -D FIBERUS_YOUNG_ESCAPE, this-alias (_gthis) receivers are NOT
+       sharing sinks: _gthis is spawn-captured in every fiber closure that
+       touches instance state, so treating it as one force-matures the
+       arguments of EVERY instance-method call in fiber closure bodies —
+       benchs/mandelbrot allocated all ~140M loop temps in mature space
+       (this.complexAdd(this.complexSquare(val), offset)), 7.5x slower than
+       hxcpp. GC-graph-wise the relaxation is covered: pointer-field stores
+       emit FIBRIX_WRITE_BARRIER (mature->young remset, cross-thread via
+       owningNursery) and the strict-STW minor scans every fiber's GCFrame
+       chain on all carriers (scheduler_gc_scan_all_fibers).
+
+       DEFAULT OFF: task#35 remains open — deep runtime-C code (sqlite/json
+       paths) can hold the ONLY reference to an object in a bare C local the
+       minor cannot see. Force-mature keeps such objects out of the nursery
+       and masks that gap; relaxing it re-exposes it (tecdoc gate A/B
+       2026-07-27: relaxed 14/16 with two young-reap faces vs 16/16 default).
+       Safe to enable for pure-compute workloads (benches) until task#35 is
+       fixed, then flip the default. *)
     | TCall ({ eexpr = TField ({ eexpr = TLocal obj_var }, _) }, args)
-      when Hashtbl.mem fiber_mature obj_var.v_id ->
+      when Hashtbl.mem fiber_mature obj_var.v_id
+           && not (!young_escape && Hashtbl.mem this_aliases obj_var.v_id) ->
         List.iter (fun arg ->
           let rec mark_locals e =
             match e.eexpr with

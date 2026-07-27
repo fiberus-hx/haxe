@@ -1994,6 +1994,11 @@ let generate com =
 	   Measured at +16ms (~0.02%) on the full alexandria build — default ON,
 	   fail-closed. -D FIBERUS_GCROOT_NOASSERT opts out. *)
 	FiberusGcRoot.debug_assertions := not (Gctx.raw_defined com "FIBERUS_GCROOT_NOASSERT");
+	(* -D FIBERUS_YOUNG_ESCAPE: relax the this-alias transitive-sharing sink in
+	   the fiber-capture escape analysis (nursery-allocate fiber-closure locals
+	   passed to this.method(...) calls). Default OFF until task#35 (deep
+	   runtime-C young-holder soundness) is fixed — see fiberusEscape.ml. *)
+	FiberusEscape.young_escape := Gctx.raw_defined com "FIBERUS_YOUNG_ESCAPE";
 	let ctx = {
 		com = com;
 		buf = Buffer.create 16000;
