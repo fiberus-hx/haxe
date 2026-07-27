@@ -4747,7 +4747,10 @@ and convert_array_call ctx arr arr_expr args arg_exprs method_name result_tc pos
   
   | "concat" ->
       let other_expr = if arg_exprs = [] then arr_expr else List.hd arg_exprs in
-      mk_expr_pos (TCECall (TCTFunc (prefix ^ "concat"), [arr_expr; other_expr])) arr_expr.ctype pos
+      (* mk_expr_inherit, NOT mk_expr_pos: the argument may carry pending_stmts
+         (e.g. an array-literal arg built via from_values); dropping them emits a
+         concat call against a never-initialized NULL temp (Issue6070/Issue2378). *)
+      { (mk_expr_inherit (TCECall (TCTFunc (prefix ^ "concat"), [arr_expr; other_expr])) arr_expr.ctype [arr_expr; other_expr]) with cpos = pos }
   
   | "join" ->
       let sep_expr = 
