@@ -6244,8 +6244,11 @@ and convert_call ctx callee args result_tc pos =
            let result = mk_expr_pos (TCERaw "((void)0)") TCVoid pos in
            { result with pending_stmts = extra_pending @ call_expr.pending_stmts @ [enter_stmt; call_stmt; exit_stmt] }
          end else begin
-           (* non-void: setup, enter, type _r = call, exit *)
-           let tmp_name = Printf.sprintf "_ext_%d" (abs (Hashtbl.hash pos)) in
+           (* non-void: setup, enter, type _r = call, exit.
+              Unique counter, not a position hash: loop unrolling duplicates
+              the same position into one C scope (redefinition errors). *)
+           let tmp_name = Printf.sprintf "_ext_%d" ctx.temp_counter in
+           ctx.temp_counter <- ctx.temp_counter + 1;
            let decl_stmt = TCSVar {
              vd_name = tmp_name;
              vd_type = ret_tc;
