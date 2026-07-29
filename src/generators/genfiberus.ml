@@ -1359,13 +1359,18 @@ let gen_header ctx com =
 	spr ctx "/* Forward declarations */\n";
 	List.iter (function
 		| TClassDecl c when not (is_skippable_abstract_impl c) ->
-			(* Forward declare all classes, extern or not (skip abstract impl classes) *)
-			print ctx "typedef struct %s %s;" (flat_path c.cl_path) (flat_path c.cl_path);
-			newline ctx;
-			(* Only non-extern classes have FibClass metadata *)
-			if not (has_class_flag c CExtern) then begin
-				print ctx "extern FibClass %s_class;" (flat_path c.cl_path);
-				newline ctx
+			(* @:structAccess externs map to TCRaw (@:native C type emitted
+			   verbatim) — no forward typedef, and flat_path would mangle the
+			   native string into invalid C. *)
+			if not (has_class_flag c CExtern && Meta.has Meta.StructAccess c.cl_meta) then begin
+				(* Forward declare all classes, extern or not (skip abstract impl classes) *)
+				print ctx "typedef struct %s %s;" (flat_path c.cl_path) (flat_path c.cl_path);
+				newline ctx;
+				(* Only non-extern classes have FibClass metadata *)
+				if not (has_class_flag c CExtern) then begin
+					print ctx "extern FibClass %s_class;" (flat_path c.cl_path);
+					newline ctx
+				end
 			end
 		| TEnumDecl e ->
 			(* Forward declare all enums - includes _meta pointer for reflection *)

@@ -70,6 +70,14 @@ let rec tc_type_of t =
   | TInst ({ cl_kind = KTypeParameter _ }, _) ->
       (* Type parameter T, K, V etc -> generic value *)
       TCFibDynamic
+  | TInst (c, _) when has_class_flag c CExtern && Meta.has Meta.StructAccess c.cl_meta ->
+      (* @:structAccess extern class = opaque C struct pointer; @:native gives
+         the verbatim C type (e.g. "struct bgfx_resolution_s*"). Maps to TCRaw
+         so field access emits plain `->` and the GC machinery (rooting,
+         barriers, frames) ignores these values entirely. *)
+      (match get_meta_string c.cl_meta Meta.Native with
+       | Some native_str -> TCRaw native_str
+       | None -> TCFibClass (flat_path c.cl_path))
   | TInst (c, params) ->
       (* Check if any type parameter is unresolved *)
       let has_type_param = List.exists (fun p ->
