@@ -6223,7 +6223,10 @@ and convert_call ctx callee args result_tc pos =
             let name_len = String.length native_name in
             let is_safe = name_len >= 5 && String.sub native_name (name_len - 5) 5 = "_safe" in
             if arg_expr.ctype = TCFibString && not is_safe then
-              mk_expr_pos (TCECall (TCTFunc "fib_string_data", [arg_expr])) (TCConstPointer TCChar) pos
+              (* mk_expr_inherit, NOT mk_expr_pos: the argument may carry pending_stmts
+                 (e.g. a string-concat temp chain); dropping them passes a
+                 never-initialized NULL GCFrame slot to fib_string_data. *)
+              { (mk_expr_inherit (TCECall (TCTFunc "fib_string_data", [arg_expr])) (TCConstPointer TCChar) [arg_expr]) with cpos = pos }
             else
               arg_expr
        ) arg_exprs in
@@ -6238,9 +6241,14 @@ and convert_call ctx callee args result_tc pos =
             Callback setup (fib_callback_create) MUST happen before enter_gc_free. *)
          let enter_stmt = TCSRaw "fib_extern_enter_gc_free();" in
          let exit_stmt = TCSRaw "fib_extern_exit_gc_free();" in
+         (* The arg pendings (e.g. string-concat chains) allocate, so they must run
+            BEFORE enter_gc_free — they stay in the result's pending_stmts below.
+            The embedded call copy must carry none, or the statement writer flushes
+            them a second time inside the zone (duplicate C declarations). *)
+         let bare_call = { call_expr with pending_stmts = [] } in
          if ret_tc = TCVoid then begin
            (* void return: setup, enter, call, exit — all in pending_stmts *)
-           let call_stmt = TCSExpr call_expr in
+           let call_stmt = TCSExpr bare_call in
            let result = mk_expr_pos (TCERaw "((void)0)") TCVoid pos in
            { result with pending_stmts = extra_pending @ call_expr.pending_stmts @ [enter_stmt; call_stmt; exit_stmt] }
          end else begin
@@ -6252,7 +6260,7 @@ and convert_call ctx callee args result_tc pos =
            let decl_stmt = TCSVar {
              vd_name = tmp_name;
              vd_type = ret_tc;
-             vd_init = Some call_expr;
+             vd_init = Some bare_call;
              vd_const = false;
              vd_static = false;
              vd_volatile = false;

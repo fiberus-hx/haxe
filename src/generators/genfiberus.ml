@@ -1999,11 +1999,13 @@ let generate com =
 	   Measured at +16ms (~0.02%) on the full alexandria build — default ON,
 	   fail-closed. -D FIBERUS_GCROOT_NOASSERT opts out. *)
 	FiberusGcRoot.debug_assertions := not (Gctx.raw_defined com "FIBERUS_GCROOT_NOASSERT");
-	(* -D FIBERUS_YOUNG_ESCAPE: relax the this-alias transitive-sharing sink in
-	   the fiber-capture escape analysis (nursery-allocate fiber-closure locals
-	   passed to this.method(...) calls). Default OFF until task#35 (deep
-	   runtime-C young-holder soundness) is fixed — see fiberusEscape.ml. *)
-	FiberusEscape.young_escape := Gctx.raw_defined com "FIBERUS_YOUNG_ESCAPE";
+	(* Relaxed this-alias transitive-sharing sink in the fiber-capture escape
+	   analysis (nursery-allocate fiber-closure locals passed to this.method(...)
+	   calls). Default ON since 2026-07-28: task#35 residual closed (2 consecutive
+	   amplified 16x8 tecdoc gates on the final tree; the earlier "residual" was a
+	   detector epoch-wrap artifact — see fiberus 455de39). -D
+	   FIBERUS_YOUNG_ESCAPE_OFF restores the old force-mature rule. *)
+	FiberusEscape.young_escape := not (Gctx.raw_defined com "FIBERUS_YOUNG_ESCAPE_OFF");
 	let ctx = {
 		com = com;
 		buf = Buffer.create 16000;

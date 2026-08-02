@@ -27,6 +27,13 @@ import haxe.ds.IntMap;
 /**
 	This Key/Value iterator can be used to iterate across maps.
 **/
+#if fiberus
+// The builtin map IMap vtable wrappers construct this class from generated C
+// (haxe_iterators_MapKeyValueIterator_new); DCE cannot see that reference, and
+// genfiberus emits a NULL vtable slot if the class is eliminated -> segfault on
+// `for (k => v in map)` through IMap. Keep it unconditionally.
+@:keep
+#end
 @:ifFeature("anon_read.keyValueIterator", "dynamic_read.keyValueIterator")
 class MapKeyValueIterator<K, V> {
 	var map:haxe.Constraints.IMap<K, V>;

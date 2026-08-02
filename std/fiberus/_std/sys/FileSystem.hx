@@ -51,10 +51,13 @@ class FileSystem {
     }
     
     /**
-     * Get absolute path (alias for fullPath).
+     * Get absolute path. Purely lexical: does not touch the file system,
+     * so it works for paths that do not exist (standard Haxe semantics).
      */
     public static function absolutePath(relPath:String):String {
-        return fullPath(relPath);
+        if (haxe.io.Path.isAbsolute(relPath))
+            return relPath;
+        return haxe.io.Path.join([Sys.getCwd(), relPath]);
     }
     
     /**
