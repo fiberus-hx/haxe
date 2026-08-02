@@ -1,0 +1,30 @@
+name: ci
+on:
+  push:
+    branches: [fiberus]
+
+jobs:
+  build-linux64:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: system deps
+        run: |
+          apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential git ca-certificates curl unzip rsync m4 pkg-config \
+            opam neko neko-dev libpcre2-dev zlib1g-dev libmbedtls-dev
+      - uses: actions/cache@v3
+        with:
+          path: ~/.opam
+          key: opam-2404-530-${{ hashFiles('haxe.opam') }}
+      - name: build static compiler
+        run: |
+          if ! opam switch list --short 2>/dev/null | grep -qx 5.3.0; then
+            opam init --bare --disable-sandboxing -y
+            opam switch create 5.3.0 -y
+          fi
+          eval "$(opam env)"
+          opam install . --deps-only -y --confirm-level=unsafe-yes
+          make -s -j"$(nproc)" STATICLINK=1 haxe
+          ./haxe -version
