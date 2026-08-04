@@ -205,7 +205,12 @@ class EventLoop {
 	}
 
 	function checkThread() {
-		#if target.threaded
+		// Fiberus: code runs on fibers that migrate between carrier threads
+		// (work stealing), so Thread.current() is not a stable identity for a
+		// loop owner — the check would throw spuriously (e.g. EntryPoint.run
+		// on the main fiber after it migrated). The event list is mutex-guarded,
+		// so skipping the affinity assertion is safe.
+		#if (target.threaded && !fiberus)
 		if( thread != null && thread != sys.thread.Thread.current() ) throw "You can't run this loop from a different thread";
 		#end
 	}
