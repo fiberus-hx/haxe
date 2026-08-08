@@ -3205,31 +3205,55 @@ and mark_anon_heap_alloc (e : tc_expr) : tc_expr =
   | TCEAnonObject (fields, false) -> { e with cexpr = TCEAnonObject (fields, true) }
   | _ -> e
 
+(* Resolve the class that physically DECLARES cf. The FInstance class cannot be
+   trusted for struct member access: the Haxe inliner rebases field accesses to
+   the call-site receiver class (e.g. Parent.loadProperty inlined into Child.load
+   carries FInstance(Child) for Parent.extensions). The C struct embeds the
+   parent (struct Child { Parent _parent; ... }), so the arrow must be emitted
+   against the declaring class's struct. Field names cannot shadow across the
+   hierarchy in Haxe, so a name walk up cl_super is unambiguous. *)
+and field_declaring_class c cf =
+  let rec walk cl =
+    if PMap.mem cf.cf_name cl.cl_fields then cl
+    else match cl.cl_super with
+      | Some (sc, _) -> walk sc
+      | None -> c
+  in
+  walk c
+
 (* Build an assignable arrow lvalue `receiver->field` for an instance field, with
    the receiver GC-rooted via lvalue_result:true. Returns a true lvalue (NOT a
    value-extracted temp), so it is a sound store / compound-assign target even when
    the receiver is volatile (e.g. an anon-field read that lifts its result into a
    temp). Shared by convert_field_assign and the compound-assign path. *)
 and instance_field_arrow_lvalue ctx obj_expr obj_etype c cf pos =
+  let c = field_declaring_class c cf in
+  ignore obj_etype;
   let field_storage_tc = tc_type_of cf.cf_type in
-  let needs_cast = match Type.follow obj_etype with
-    | Type.TInst (obj_class, _) -> obj_class.cl_path <> c.cl_path
-    | _ -> false
-  in
+  (* Cast decision must use the C-side type of the receiver, not the Haxe AST
+     type: an inlined parent-method body keeps its receiver typed as the parent
+     in the AST, but the emitted C value is the enclosing function's `this`
+     local typed as the SUBCLASS struct (which only embeds the parent) — the
+     AST comparison sees parent==parent and skips the required upcast. Same
+     rule as the method-call path (safe_obj.ctype <> this_type). *)
+  let class_tc = TCFibClass (flat_path c.cl_path) in
   wrap_single_gc_extraction_ctx ~lvalue_result:true (Some ctx) (fun safe_obj ->
     let safe_obj =
       if safe_obj.ctype = TCFibDynamic then
-        let class_tc = TCFibClass (flat_path c.cl_path) in
         let obj_ptr = mk_expr (TCECall (TCTFunc "fib_dynamic_to_object", [safe_obj])) TCFibObject in
         mk_expr (TCECast (class_tc, obj_ptr)) class_tc
       else safe_obj
     in
-    if needs_cast then begin
-      let class_name = flat_path c.cl_path in
-      let cast_expr = mk_expr (TCECast (TCFibClass class_name, safe_obj)) (TCFibClass class_name) in
-      mk_expr_pos (TCEArrow (cast_expr, ident cf.cf_name)) field_storage_tc pos
-    end else
-      mk_expr_pos (TCEArrow (safe_obj, ident cf.cf_name)) field_storage_tc pos
+    let safe_obj =
+      (* Only rebase class-struct receivers: builtins (Array/String/Map) are
+         represented by runtime structs (FibArray*, ...), and casting them to
+         their incomplete class typedef is a C error. *)
+      match safe_obj.ctype with
+      | (TCFibClass _ | TCFibObject) when safe_obj.ctype <> class_tc ->
+          mk_expr (TCECast (class_tc, safe_obj)) class_tc
+      | _ -> safe_obj
+    in
+    mk_expr_pos (TCEArrow (safe_obj, ident cf.cf_name)) field_storage_tc pos
   ) obj_expr
 
 (* Convert field assignment - may need write barrier *)
@@ -4313,10 +4337,14 @@ and convert_field_access ctx obj fa result_tc pos =
           (* Regular instance field access - use GC-safe extraction if obj is volatile.
            * This ensures that if obj came from an array element access or method call,
            * the intermediate pointer is rooted before we dereference it. *)
-          let needs_cast = match Type.follow obj.Type.etype with
-            | Type.TInst (obj_class, _) -> obj_class.cl_path <> c.cl_path
-            | _ -> false
-          in
+          (* Emit the arrow against the class that DECLARES the field, and decide
+             the cast from the C-side receiver type (safe_obj.ctype), not the Haxe
+             AST type: an inlined parent-method body keeps its receiver typed as
+             the parent in the AST while the emitted C value is the enclosing
+             function's `this` local typed as the SUBCLASS struct (which only
+             embeds the parent). Same rule as the method-call path. *)
+          let c = field_declaring_class c cf in
+          let class_tc = TCFibClass (flat_path c.cl_path) in
           (* Field's storage type may differ from expression type in generics:
            * e.g., Node<T>.next has storage type FibDynamic but expression type Node<Int>* *)
           let arrow_tc = if field_storage_tc <> result_tc then field_storage_tc else result_tc in
@@ -4325,19 +4353,21 @@ and convert_field_access ctx obj fa result_tc pos =
                unbox to the declaring class pointer before arrow access. *)
             let safe_obj =
               if safe_obj.ctype = TCFibDynamic then
-                let class_tc = TCFibClass (flat_path c.cl_path) in
                 let obj_ptr = mk_expr (TCECall (TCTFunc "fib_dynamic_to_object", [safe_obj])) TCFibObject in
                 mk_expr (TCECast (class_tc, obj_ptr)) class_tc
               else safe_obj
             in
+            let safe_obj =
+              (* Only rebase class-struct receivers: builtins (Array/String/Map)
+                 are represented by runtime structs (FibArray*, ...), and casting
+                 them to their incomplete class typedef is a C error. *)
+              match safe_obj.ctype with
+              | (TCFibClass _ | TCFibObject) when safe_obj.ctype <> class_tc ->
+                  mk_expr (TCECast (class_tc, safe_obj)) class_tc
+              | _ -> safe_obj
+            in
             let arrow_expr =
-              if needs_cast then begin
-                (* Cast to parent class type for inherited field access *)
-                let class_name = flat_path c.cl_path in
-                let cast_expr = mk_expr (TCECast (TCFibClass class_name, safe_obj)) (TCFibClass class_name) in
-                mk_expr_pos (TCEArrow (cast_expr, ident cf.cf_name)) arrow_tc pos
-              end else
-                mk_expr_pos (TCEArrow (safe_obj, ident cf.cf_name)) arrow_tc pos
+              mk_expr_pos (TCEArrow (safe_obj, ident cf.cf_name)) arrow_tc pos
             in
             (* Unbox from storage type if needed, e.g. FibDynamic to Node pointer *)
             if arrow_tc <> result_tc then
