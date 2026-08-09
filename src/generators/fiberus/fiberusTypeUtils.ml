@@ -113,7 +113,6 @@ let rec tc_type_of t =
       | (["fiberus"], "Float32") -> TCFloat32
       | (["fiberus"], "Float64") -> TCFloat64
       | (["fiberus"], "SizeT") -> TCSizeT
-      | (["fiberus"], "AtomicInt") -> TCAtomicInt
       | _ ->
           (* Check for @:native metadata before falling back to underlying type *)
           let underlying = Abstract.get_underlying_type a tl in
