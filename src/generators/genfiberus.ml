@@ -1930,6 +1930,12 @@ let gen_runtime_globals gc_roots =
 	Buffer.add_string buf "void fib_throw(FibDynamic exc) {\n";
 	Buffer.add_string buf "\t_fib_current_exception = exc;\n";
 	Buffer.add_string buf "\tFiber* f = fiber_current();\n";
+	Buffer.add_string buf "#ifdef FIBERUS_TRACY\n";
+	Buffer.add_string buf "\t/* longjmp skips the __attribute__((cleanup)) frame pops, so end every\n";
+	Buffer.add_string buf "\t * open Tracy zone here while the frames are still intact. The catch\n";
+	Buffer.add_string buf "\t * handler (_FIB_CATCH_SF_RESTORE) re-opens the surviving frames' zones. */\n";
+	Buffer.add_string buf "\tif (f) fib_tracy_suspend_zones(f);\n";
+	Buffer.add_string buf "#endif\n";
 	Buffer.add_string buf "\tif (f && f->exc_stack_top > 0) {\n";
 	Buffer.add_string buf "\t\tlongjmp(*(jmp_buf*)f->exc_stack[--f->exc_stack_top], 1);\n";
 	Buffer.add_string buf "\t} else if (_fib_tls_exc_stack_top > 0) {\n";
