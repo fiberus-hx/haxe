@@ -181,6 +181,10 @@ let needs_gc_marking_tc = function
 	 * the minor-GC remembered-set rescan never evacuated them → reaped while still
 	 * referenced → UAF (tecdoc statsSnapshot crash, 2026-05-27). *)
 	| TCFibDynamic -> true
+	(* Enum structs embed FibDynamic params[] holding payload heap refs — marked
+	 * via fib_enum_mark(ctx, &field). Same hole as TCFibDynamic, found 2026-08-14
+	 * (boxed-enum GC hole family, docs/repro-enum-gc). *)
+	| TCFibEnum _ -> true
 	| _ -> false
 
 (* ===========================================================================
@@ -310,11 +314,15 @@ let gen_class_impl ctx c =
 				@ parent_call_stmts
 				@ List.map (fun cf ->
 					(* FibDynamic fields are by-value structs holding a tagged GC ptr:
-					 * mark by reference via gc_mark_dynamic. Pointer fields (and
-					 * MethDynamic void* closures) pass the pointer to gc_mark_object. *)
+					 * mark by reference via gc_mark_dynamic. Enum fields embed
+					 * FibDynamic params[] — walked by fib_enum_mark. Pointer fields
+					 * (and MethDynamic void* closures) pass the pointer to
+					 * gc_mark_object. *)
 					(match tc_type_of cf.cf_type with
 					 | TCFibDynamic ->
 						TCSRaw (Printf.sprintf "gc_mark_dynamic(ctx, &this->%s);" (ident cf.cf_name))
+					 | TCFibEnum _ ->
+						TCSRaw (Printf.sprintf "fib_enum_mark(ctx, &this->%s);" (ident cf.cf_name))
 					 | _ ->
 						TCSRaw (Printf.sprintf "gc_mark_object(ctx, this->%s);" (ident cf.cf_name)))
 				) gc_fields
@@ -1975,6 +1983,10 @@ let gen_runtime_globals gc_roots =
 		else if c_type = "FibDynamic" then
 			(* FibDynamic contains a union with pointer, register address of the whole value *)
 			Buffer.add_string buf (Printf.sprintf "\tgc_add_root((void**)&%s_%s);\n" class_name field_name)
+		else if c_type = "__enum_struct__" then
+			(* Enum-typed static: embedded struct — precise param walk via the
+			 * dedicated enum-root registry (gc_add_enum_root, fibrix.cpp) *)
+			Buffer.add_string buf (Printf.sprintf "\tgc_add_enum_root((void*)&%s_%s);\n" class_name field_name)
 	) gc_roots;
 	Buffer.add_string buf "}\n";
 	Buffer.contents buf
@@ -2051,11 +2063,20 @@ let generate com =
 			List.iter (fun cf ->
 				match cf.cf_kind with
 				| Var _ when not (has_class_field_flag cf CfNoLookup) ->
-					(* Regular class static variable - check if it needs GC root *)
-					if haxe_type_needs_gc_root cf.cf_type then begin
-						let c_type = s_type ctx cf.cf_type in
-						gc_roots := (class_name, ident cf.cf_name, c_type) :: !gc_roots
-					end
+					(* Enum statics checked FIRST: embedded structs (not pointer
+					 * slots), registered via gc_add_enum_root so both collectors
+					 * walk their FibDynamic params (enum-GC hole E). Must precede
+					 * the needs_gc_root branch — TCFibEnum is in that predicate
+					 * since hole C (local rooting), and the pointer-root branch
+					 * would misregister the struct as gc_add_root(&static._meta). *)
+					(match tc_type_of cf.cf_type with
+					| TCFibEnum _ ->
+						gc_roots := (class_name, ident cf.cf_name, "__enum_struct__") :: !gc_roots
+					| _ ->
+						if haxe_type_needs_gc_root cf.cf_type then begin
+							let c_type = s_type ctx cf.cf_type in
+							gc_roots := (class_name, ident cf.cf_name, c_type) :: !gc_roots
+						end)
 				| Method MethDynamic when has_class_field_flag cf CfStatic ->
 					(* Static dynamic function — the closure pointer needs GC root *)
 					gc_roots := (class_name, "_dyn_" ^ ident cf.cf_name, "void*") :: !gc_roots

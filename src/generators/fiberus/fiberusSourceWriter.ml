@@ -676,6 +676,10 @@ and write_expr_kind (w : writer) (ek : tc_expr_kind) (t : tc_type) : unit =
           | TCBool -> writef w "fib_dynamic_bool(%s)" capture_expr
           | TCFibString -> writef w "fib_dynamic_string(%s)" capture_expr
           | TCFibDynamic -> write w capture_expr
+          (* Enum structs must heap-box (a 144B struct cannot live in a 16B
+             FibDynamic capture slot; the old `_` fallthrough emitted an
+             aggregate-to-pointer cast = C compile error on first use). *)
+          | TCFibEnum name -> writef w "fib_dynamic_enum_val(%s, %s)" name capture_expr
           (* Use fib_dynamic_object() instead of a compound literal to avoid
              -Wclobbered when the closure creation sits inside a setjmp scope
              (try/catch).  Compound literals have automatic storage that GCC
@@ -1007,19 +1011,34 @@ and write_stmt (w : writer) (s : tc_stmt) : unit =
          value union by type (fib_dynamic_gc_ptr) — NEVER its {type,pad} word-0, which
          the old flat scan fed to the evacuator/marker as a pointer (the (X<<32)|tag
          torn-slot crash). `n` stays the total pointer-word count (FibDynamic = 2). *)
-      let ptr_slots = List.filter (fun s -> not (is_fib_dynamic s.gfs_type)) info.gfi_slots in
+      (* Enum-struct region (enum-GC hole C, 2026-08-14): enum locals/params are
+         {_meta, index, FibDynamic params[N]} structs whose params hold payload
+         heap refs. They live BEYOND the `count` words as size-prefixed entries
+         { size_t _esz_<name>; EnumType <name>; } — the compile-time sizeof in
+         the initializer gives the walker its stride even before the local is
+         first assigned; enum_count goes in the header (walker: params visited
+         like dyn slots). All entries 8-aligned, no padding between. *)
+      let ptr_slots = List.filter (fun s -> not (is_fib_dynamic s.gfs_type) && not (is_enum_struct s.gfs_type)) info.gfi_slots in
       let dyn_slots = List.filter (fun s -> is_fib_dynamic s.gfs_type) info.gfi_slots in
+      let enum_slots = List.filter (fun s -> is_enum_struct s.gfs_type) info.gfi_slots in
       let ordered = ptr_slots @ dyn_slots in
       let dyn_count = List.length dyn_slots in
+      let enum_count = List.length enum_slots in
       let n = List.length ptr_slots + 2 * dyn_count in
-      if n > 0 then begin
+      if n > 0 || enum_count > 0 then begin
         writef w "struct { GCFrame _hdr;";
         List.iter (fun slot ->
           write w " ";
           write_type w slot.gfs_type;
           writef w " %s;" slot.gfs_name
         ) ordered;
-        writef w " } %s = { { FIB_CTX ? FIB_CTX->topFrame : NULL, %d, %d }" info.gfi_name n dyn_count;
+        List.iter (fun slot ->
+          writef w " size_t _esz_%s;" slot.gfs_name;
+          write w " ";
+          write_type w slot.gfs_type;
+          writef w " %s;" slot.gfs_name
+        ) enum_slots;
+        writef w " } %s = { { FIB_CTX ? FIB_CTX->topFrame : NULL, %d, %d, %d }" info.gfi_name n dyn_count enum_count;
         List.iter (fun slot ->
           write w ", ";
           (match slot.gfs_init with
@@ -1031,6 +1050,17 @@ and write_stmt (w : writer) (s : tc_stmt) : unit =
             else
               write w "NULL")
         ) ordered;
+        List.iter (fun slot ->
+          write w ", sizeof(";
+          write_type w slot.gfs_type;
+          write w "), ";
+          (match slot.gfs_init with
+          | Some e -> write_expr w e
+          | None ->
+            write w "(";
+            write_type w slot.gfs_type;
+            write w "){ ._meta = NULL, .index = -1 }")
+        ) enum_slots;
         write w " };";
         newline w;
         writef w "GC_FRAME_PUSH(FIB_CTX, %s);" info.gfi_name;
@@ -1424,6 +1454,11 @@ let capture_extract_expr (cap : tc_capture) : string =
   | TCFibClosure -> Printf.sprintf "(FibClosure*)_closure->captures[%d].data.ptrVal" idx
   | TCFibDynamic -> Printf.sprintf "_closure->captures[%d]" idx
   | TCFibArray _ -> Printf.sprintf "(%s)_closure->captures[%d].data.arrayVal" (tc_type_to_string cap.cap_type) idx
+  (* Enum capture = heap box (see the TCEClosureCreate packing arm): unbox by
+     deref-copying the boxed struct, null-sentinel on a null capture. *)
+  | TCFibEnum name -> Printf.sprintf
+      "((_closure->captures[%d].type == FIB_TYPE_NULL) ? (%s){ ._meta = NULL, .index = -1 } : (*(%s*)fib_dynamic_to_ptr(_closure->captures[%d])))"
+      idx name name idx
   | t -> Printf.sprintf "(%s)_closure->captures[%d].data.ptrVal" (tc_type_to_string t) idx
 
 (* Helper: get C expression for boxing value to FibDynamic based on type *)
@@ -1538,10 +1573,29 @@ let wrapper_managed_args (args : tc_type list) : (int * string * tc_type) list =
   |> List.filter (fun (_, _, t) -> needs_gc_root t)
 
 (* Emit the GCFrame struct decl + GC_FRAME_PUSH + per-arg slot publishes.
- * Returns true if a frame was emitted. *)
+ * Returns true if a frame was emitted.
+ *
+ * The header contract (fibrix.h GCFrame): count = pointer WORDS (a FibDynamic
+ * slot is 2 words), dyn_count = number of FibDynamic slots, and the walker
+ * assumes pure-pointer slots FIRST, then FibDynamics. The original emission
+ * passed the MEMBER count with dyn_count zero-filled and members in arg
+ * order — the GC then flat-scanned FibDynamic {type,pad} words as pointers
+ * (feeding the precise-root-trust evacuation garbage) and never visited the
+ * words beyond the short count at all (tail members unrooted → reap of live
+ * objects; the 2026-08-14 ui_demo ComputedStyle_update crash family). *)
 let write_wrapper_gcframe_prologue (w : writer) (managed : (int * string * tc_type) list) : bool =
   if managed = [] then false
   else begin
+    (* Partition once; decls and initializers MUST iterate the same lists.
+     * Enum-struct args form the size-prefixed region beyond the counted
+     * words (same layout as TCSGCFrameDecl's enum region). *)
+    let ptr_args = List.filter (fun (_, _, t) -> not (is_fib_dynamic t) && not (is_enum_struct t)) managed in
+    let dyn_args = List.filter (fun (_, _, t) -> is_fib_dynamic t) managed in
+    let enum_args = List.filter (fun (_, _, t) -> is_enum_struct t) managed in
+    let ordered = ptr_args @ dyn_args in
+    let n_words = List.length ptr_args + 2 * List.length dyn_args in
+    let n_dyn = List.length dyn_args in
+    let n_enum = List.length enum_args in
     write w "FIB_GC_CTX;";
     newline w;
     write w "(void)FIB_CTX;";
@@ -1551,14 +1605,27 @@ let write_wrapper_gcframe_prologue (w : writer) (managed : (int * string * tc_ty
       write w " ";
       write_type w typ;
       writef w " %s;" name
-    ) managed;
+    ) ordered;
+    List.iter (fun (_, name, typ) ->
+      writef w " size_t _esz_%s;" name;
+      write w " ";
+      write_type w typ;
+      writef w " %s;" name
+    ) enum_args;
     write w " } _wgc = { { FIB_CTX ? FIB_CTX->topFrame : NULL, ";
-    writef w "%d }" (List.length managed);
+    writef w "%d, %d, %d }" n_words n_dyn n_enum;
     List.iter (fun (_, _, typ) ->
       match typ with
       | TCFibDynamic -> write w ", (FibDynamic){0}"
       | _ -> write w ", NULL"
-    ) managed;
+    ) ordered;
+    List.iter (fun (_, _, typ) ->
+      write w ", sizeof(";
+      write_type w typ;
+      write w "), (";
+      write_type w typ;
+      write w "){ ._meta = NULL, .index = -1 }"
+    ) enum_args;
     write w " };";
     newline w;
     write w "GC_FRAME_PUSH(FIB_CTX, _wgc);";

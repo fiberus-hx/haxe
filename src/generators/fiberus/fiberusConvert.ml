@@ -442,7 +442,12 @@ let mark_volatile_for_try (stmts : tc_stmt list) : tc_stmt list =
   if not has_try then stmts
   else
     List.map (function
-      | TCSVar vd when not (needs_gc_root vd.vd_type) && not vd.vd_volatile ->
+      (* Enum locals keep the volatile promotion even though TCFibEnum is now
+       * in needs_gc_root (hole C): rooting is liveness-gated (GCROOT_V2), so
+       * an enum local that stays unslotted (or with V2 off) would lose its
+       * setjmp/longjmp protection. A slotted enum local reads through _gc.x
+       * anyway; the volatile bare local only stages writes — harmless. *)
+      | TCSVar vd when (not (needs_gc_root vd.vd_type) || is_enum_struct vd.vd_type) && not vd.vd_volatile ->
           TCSVar { vd with vd_volatile = true }
       | other -> other
     ) stmts
@@ -2007,20 +2012,10 @@ let rec convert_expr (ctx : conv_ctx) (e : texpr) : tc_expr =
             ~add_slot:(fun n t -> gc_frame_add_slot body_ctx n t)
             params_for_liveness normd
         end else normd in
-      (* For non-GC enum params with defaults, emit null-sentinel substitution.
-         These are value-type params not tracked in the GC frame but need
-         their default applied when the caller passes the null sentinel. *)
-      let enum_default_stmts = List.filter_map (fun (arg, default_opt) ->
-        match arg.fa_type, default_opt with
-        | TCFibEnum _, Some default_e when (match default_e.Type.eexpr with Type.TConst Type.TNull -> false | _ -> true) ->
-            let converted = convert_expr ctx default_e in
-            let index_field = mk_expr (TCERaw (arg.fa_name ^ ".index")) TCInt32 in
-            let null_check = mk_expr (TCEBinop (TCOpEq, index_field, mk_expr (TCEUnop (TCUNeg, mk_expr (TCEInt 1l) TCInt32)) TCInt32)) TCBool in
-            let assign = TCSExpr (mk_expr (TCEAssign (mk_expr (TCELocal arg.fa_name) arg.fa_type, converted)) arg.fa_type) in
-            Some (TCSIf (null_check, [assign], None))
-        | _ -> None
-      ) args_with_defaults in
-      let body_stmts = enum_default_stmts @ body_stmts in
+      (* Enum params are GC-rooted since hole C: eager-slotted with the default
+         carried by the frame-init ternary above (index==-1 sentinel). The old
+         bare-local default-substitution block that lived here wrote the bare
+         param while all reads route through the _gc slot — removed. *)
       (* Build prologue: FIB_GC_CTX + GCFrame + capture extraction *)
       let prologue = ref [TCSGCCtx] in
       (* Suppress -Wunused-parameter for scalar (non-GC) closure args *)
@@ -3365,6 +3360,16 @@ and convert_field_assign ctx e1 e2 pos =
         && effective_lhs_tc <> TCFibDynamic in
       let needs_dyn_barrier = is_instance_field && needs_write_barrier_tc rhs_tc
         && effective_lhs_tc = TCFibDynamic in
+      (* Enum-struct field: the store copies FibDynamic params (payload heap
+         refs) into the holder — barrier each param via the fib_enum_* helpers.
+         Checked FIRST and deliberately NOT via needs_write_barrier_tc: routing
+         an enum struct into FIBRIX_WRITE_BARRIER(obj, <struct>) is a C type
+         error. Also closes the stale-receiver hazard: the plain-assign path
+         never materialized an allocating RHS (enum constructors allocate via
+         payload args), so the receiver could be loaded before the alloc's
+         minor GC moved it — same class as the PBKDF2 fix. *)
+      let needs_enum_barrier = is_instance_field &&
+        (match effective_lhs_tc with TCFibEnum _ -> true | _ -> false) in
       (* When obj is reached through a Dynamic-typed slot (e.g. generic-erased
        * container field like `q:ListNode<T>` storing as FibDynamic), obj_expr's
        * C type is TCFibDynamic but the WB macros expect a void*-compatible
@@ -3375,7 +3380,30 @@ and convert_field_assign ctx e1 e2 pos =
           mk_expr (TCECall (TCTFunc "fib_dynamic_to_object", [obj_expr])) TCFibObject
         else obj_expr
       in
-      if needs_ptr_barrier then begin
+      if needs_enum_barrier then begin
+        (* Emit: (tmp = rhs; fib_enum_satb_log(&obj->f), fib_enum_satb_log(&tmp),
+         *        fib_enum_write_barrier(obj, &tmp), obj->f = tmp)
+         * SATB old = deletion barrier for the overwritten params; SATB new =
+         * Dijkstra insertion barrier; write barrier = remset entries for a
+         * mature holder receiving young payload refs. Unconditional temp
+         * materialization forces the receiver re-read after any allocating RHS. *)
+        let tmp_name = Printf.sprintf "_wb_%d" ctx.temp_counter in
+        ctx.temp_counter <- ctx.temp_counter + 1;
+        let tmp_var = TCSVar { vd_name = tmp_name; vd_type = rhs.ctype; vd_init = Some rhs;
+          vd_static = false; vd_const = false; vd_volatile = false } in
+        let rhs = mk_expr (TCELocal tmp_name) rhs.ctype in
+        let seq_stmts = seq_stmts @ [tmp_var] in
+        let lhs_addr = mk_expr (TCEAddrOf lhs_expr) (TCPointer effective_lhs_tc) in
+        let rhs_addr = mk_expr (TCEAddrOf rhs) (TCPointer rhs.ctype) in
+        let satb_old = mk_expr (TCECall (TCTFunc "fib_enum_satb_log", [lhs_addr])) TCVoid in
+        let satb_new = mk_expr (TCECall (TCTFunc "fib_enum_satb_log", [rhs_addr])) TCVoid in
+        let barrier = mk_expr (TCECall (TCTFunc "fib_enum_write_barrier", [wb_obj_expr; rhs_addr])) TCVoid in
+        let assign = mk_expr (TCEAssign (lhs_expr, rhs)) effective_lhs_tc in
+        let result = mk_expr_pos (TCEComma [satb_old; satb_new; barrier; assign]) effective_lhs_tc pos in
+        { result with
+          pending_stmts = obj_expr.pending_stmts @ lhs_expr.pending_stmts @ rhs.pending_stmts @ seq_stmts @ result.pending_stmts;
+          gc_roots = obj_expr.gc_roots + lhs_expr.gc_roots + rhs.gc_roots }
+      end else if needs_ptr_barrier then begin
         (* Emit: (FIBRIX_SATB_LOG(obj->field), FIBRIX_WRITE_BARRIER(obj, rhs), obj->field = rhs)
          * SATB deletion barrier: log old value before overwrite for concurrent marking.
          * For expressions with side effects (calls, allocations), extract rhs
@@ -7802,22 +7830,11 @@ let convert_class_method ctx name (func : tfunc) is_static class_name =
         ~add_slot:(fun n t -> gc_frame_add_slot body_ctx n t)
         params_for_liveness normd
     end else normd in
-  (* For non-GC enum params with defaults, emit null-sentinel substitution.
-     These are value-type params not tracked in the GC frame but need
-     their default applied when the caller passes the null sentinel. *)
-  let enum_default_stmts = List.filter_map (fun (v, default_opt) ->
-    let tc = tc_type_of v.v_type in
-    let vname = ident v.v_name in
-    match tc, default_opt with
-    | TCFibEnum _, Some default_e when (match default_e.Type.eexpr with Type.TConst Type.TNull -> false | _ -> true) ->
-        let converted = convert_expr ctx default_e in
-        let index_field = mk_expr (TCERaw (vname ^ ".index")) TCInt32 in
-        let null_check = mk_expr (TCEBinop (TCOpEq, index_field, mk_expr (TCEUnop (TCUNeg, mk_expr (TCEInt 1l) TCInt32)) TCInt32)) TCBool in
-        let assign = TCSExpr (mk_expr (TCEAssign (mk_expr (TCELocal vname) tc, converted)) tc) in
-        Some (TCSIf (null_check, [assign], None))
-    | _ -> None
-  ) filtered_args in
-  let body_stmts = enum_default_stmts @ body_stmts in
+  (* Enum params are GC-rooted since hole C (needs_gc_root includes TCFibEnum):
+     they are eager-slotted with their default carried by the frame-init
+     ternary above (index==-1 sentinel). The old bare-local default-substitution
+     block that lived here wrote the bare param while all reads route through
+     the _gc slot — removed. *)
   (* Propagate closures and counters back to caller's context *)
   ctx.closures <- body_ctx.closures @ ctx.closures;
   ctx.closure_counter <- body_ctx.closure_counter;

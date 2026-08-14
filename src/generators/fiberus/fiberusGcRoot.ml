@@ -77,10 +77,17 @@ let rec rewrite_expr (frame : string) (to_rewrite : SS.t) (e : tc_expr) : tc_exp
     | TCEParentField (s, t, f) -> TCEParentField (r s, t, f)
     | TCEDeref s -> TCEDeref (r s)
     | TCEAddrOf s ->
-        (* &x: NEVER rewrite, because &_gc.x is still a valid lvalue but it
-         * destroys the rooting invariant for callees that expect a pointer
-         * into a non-GC location.  Leave the child verbatim. *)
-        TCEAddrOf s
+        (* &x: NEVER rewrite for pointer-typed locals — &_gc.x is still a valid
+         * lvalue but it destroys the rooting invariant for callees that expect
+         * a pointer into a non-GC location.  Leave the child verbatim.
+         * EXCEPTION — enum-struct locals (hole C): the frame slot IS the
+         * variable's storage-of-record (reads route through _gc.x, the GC
+         * heals params in the slot), so &x on a slotted enum must yield
+         * &_gc.x — the bare local is a stale write-staging copy. No AST path
+         * emits TCEAddrOf(enum local) today; this keeps a future one correct. *)
+        (match s.cexpr, s.ctype with
+         | TCELocal name, TCFibEnum _ when SS.mem name to_rewrite -> TCEAddrOf (r s)
+         | _ -> TCEAddrOf s)
     | TCEBinop (op, a, b) -> TCEBinop (op, r a, r b)
     | TCEUnop (op, s) -> TCEUnop (op, r s)
     | TCEAssign (lhs, rhs) ->

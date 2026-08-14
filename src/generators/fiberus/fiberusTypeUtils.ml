@@ -254,6 +254,11 @@ let rec needs_gc_root = function
   | TCFibArray _ | TCFibDynamic
   | TCFibIntMap | TCFibStringMap | TCFibInt64Map | TCFibObjectMap
   | TCFibWeakMap | TCFibBytesData -> true
+  (* Enum structs embed FibDynamic params[] holding payload heap refs; a bare
+   * C copy goes stale (moved payloads) or is the only ref (reap) across
+   * safepoints — enum-GC hole C, 2026-08-14 (docs/repro-enum-gc family).
+   * Rooted as size-prefixed GCFrame enum-region entries. *)
+  | TCFibEnum _ -> true
   | TCPointer inner -> needs_gc_root inner
   | tc when is_map_iterator_type tc -> true
   | _ -> false
