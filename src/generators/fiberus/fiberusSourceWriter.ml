@@ -349,14 +349,22 @@ and write_expr_kind (w : writer) (ek : tc_expr_kind) (t : tc_type) : unit =
           match arg_type with
           | TCFibDynamic -> write_expr w arg
           | _ ->
-              let box_func = box_func_name (box_kind_of_type arg_type) in
-              if box_func = "" then
-                write_expr w arg
-              else begin
-                writef w "%s(" box_func;
-                write_expr w arg;
-                write w ")"
-              end
+              (match box_kind_of_type arg_type with
+              | TCBoxEnum enum_name ->
+                  (* Enums box by address+size — same addressable-temp emission
+                     as TCEBox below (missed here when the signature changed). *)
+                  writef w "({ %s _enum_tmp = (" enum_name;
+                  write_expr w arg;
+                  writef w "); _enum_tmp.index == -1 ? fib_dynamic_null() : fib_dynamic_enum(&_enum_tmp, sizeof(%s)); })" enum_name
+              | kind ->
+                  let box_func = box_func_name kind in
+                  if box_func = "" then
+                    write_expr w arg
+                  else begin
+                    writef w "%s(" box_func;
+                    write_expr w arg;
+                    write w ")"
+                  end)
         ) else (fun arg _arg_type -> write_expr w arg)
       in
       (* Check if closure is a simple expression that can be safely evaluated twice *)
