@@ -53,10 +53,30 @@ class FileInput extends haxe.io.Input {
     /**
      * Read all remaining content from the file.
      * Override needed because base class doesn't have virtual dispatch.
+     * Pre-sizes from fstat for regular files: the BytesBuffer grow path
+     * reallocs per 16KB chunk — quadratic bytes moved on big files (a
+     * 400MB glb cost seconds, a >2GB one wrapped the Int32 buffer length
+     * and spun jemalloc's purger forever). Bytes length is Int32 — files
+     * beyond that limit are a hard error, not a hang.
      */
     override public function readAll(?bufsize:Int):haxe.io.Bytes {
+        var remain64 = haxe.Int64.sub(fileSize, pos);
+        if (haxe.Int64.compare(remain64, haxe.Int64.ofInt(0x7fffffff)) > 0)
+            throw haxe.io.Error.Custom("readAll: file exceeds the 2GB Bytes limit (" + haxe.Int64.toStr(remain64) + " bytes remain)");
+        var remain = haxe.Int64.toInt(remain64);
+        if (remain > 0) {
+            var out = haxe.io.Bytes.alloc(remain);
+            var got = 0;
+            try {
+                while (got < remain)
+                    got += readBytes(out, got, remain - got);
+            } catch (e:haxe.io.Eof) {}
+            return got == remain ? out : out.sub(0, got);
+        }
+
+        // size unknown or zero (pipes, /proc): chunked growth fallback
         if (bufsize == null) bufsize = 16384;
-        
+
         var buf = haxe.io.Bytes.alloc(bufsize);
         var total = new haxe.io.BytesBuffer();
         try {
@@ -75,24 +95,38 @@ class FileInput extends haxe.io.Input {
      * Seek to position in file.
      */
     public function seek(p:Int, pos:FileSeek):Void {
+        seek64(haxe.Int64.ofInt(p), pos);
+    }
+
+    /**
+     * Seek to a 64-bit position (files past 2GB — the Int seek caps at 2^31-1).
+     */
+    public function seek64(p:haxe.Int64, pos:FileSeek):Void {
         if (isClosed) throw haxe.io.Error.Custom("File is closed");
         var whence = switch (pos) {
             case SeekBegin: OpenFlags.SEEK_SET;
             case SeekCur: OpenFlags.SEEK_CUR;
             case SeekEnd: OpenFlags.SEEK_END;
         };
-        var newPos = FD.lseek(fd, haxe.Int64.ofInt(p), whence);
+        var newPos = FD.lseek(fd, p, whence);
         if (haxe.Int64.compare(newPos, haxe.Int64.ofInt(0)) < 0) {
             throw haxe.io.Error.Custom("Seek error");
         }
         this.pos = newPos;
     }
-    
+
     /**
-     * Get current file position.
+     * Get current file position. Throws "Overflow" past 2GB — use tell64.
      */
     public function tell():Int {
         return haxe.Int64.toInt(pos);
+    }
+
+    /**
+     * Get current file position as 64 bits.
+     */
+    public function tell64():haxe.Int64 {
+        return pos;
     }
     
     /**

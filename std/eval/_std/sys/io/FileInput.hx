@@ -33,6 +33,16 @@ class FileInput extends haxe.io.Input {
 
 	extern public function tell():Int;
 
+	// 64-bit variants (fiberus core extension) — the macro interpreter has
+	// no >2GB use case, delegate with the honest overflow throw
+	public function seek64(p:haxe.Int64, pos:FileSeek):Void {
+		seek(haxe.Int64.toInt(p), pos);
+	}
+
+	public function tell64():haxe.Int64 {
+		return haxe.Int64.ofInt(tell());
+	}
+
 	extern public override function readByte():Int;
 
 	extern public override function readBytes(bytes:haxe.io.Bytes, pos:Int, len:Int):Int;
