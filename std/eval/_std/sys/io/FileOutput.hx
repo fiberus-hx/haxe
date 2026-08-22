@@ -33,6 +33,16 @@ class FileOutput extends haxe.io.Output {
 
 	extern public function tell():Int;
 
+	// 64-bit variants (fiberus core extension) — the macro interpreter has
+	// no >2GB use case, delegate with the honest overflow throw
+	public function seek64(p:haxe.Int64, pos:FileSeek):Void {
+		seek(haxe.Int64.toInt(p), pos);
+	}
+
+	public function tell64():haxe.Int64 {
+		return haxe.Int64.ofInt(tell());
+	}
+
 	extern public override function writeByte(c:Int):Void;
 
 	extern public override function writeBytes(bytes:haxe.io.Bytes, pos:Int, len:Int):Int;
