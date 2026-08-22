@@ -35,6 +35,43 @@ let ident s =
   else if s = "init" || s = "new" then "_hx_" ^ s  (* Avoid collision with constructor _init/_new *)
   else s
 
+(* Names the generator itself declares in scopes that can also contain user
+ * locals/params (thunk/closure signatures, statement-exprs, GC frames). *)
+let reserved_locals =
+  let h = Hashtbl.create 16 in
+  List.iter (fun s -> Hashtbl.add h s ()) [
+    "_c"; "_closure"; "_fc"; "_this"; "_wret"; "_wgc"; "_hdr";
+    "_ivt"; "_unbox_tmp"; "__ret"; "__ret_fp"; "_fib_gc_ctx";
+  ];
+  h
+
+(* Numbered generator-temp families: a user name of shape <prefix><digits>
+ * could collide with an emitted temp; names with a non-digit tail cannot. *)
+let reserved_temp_prefixes =
+  ["_gc_tmp"; "_anf"; "_arg"; "_typed"; "_tern"; "_boolop";
+   "_seq_"; "_cmpd_"; "_wb_"; "_old_"; "_ext_"]
+
+let starts_with_prefix p s =
+  let pl = String.length p in
+  String.length s > pl && String.sub s 0 pl = p
+
+let matches_temp_family s =
+  List.exists (fun p ->
+    starts_with_prefix p s &&
+    (let rec digits i = i >= String.length s || (s.[i] >= '0' && s.[i] <= '9' && digits (i + 1)) in
+     digits (String.length p))
+  ) reserved_temp_prefixes
+
+(* Escape a Haxe local/param name for the C variable namespace. Without this,
+ * e.g. a user param named _c produces thunk(FibClosure* _c, int _c).
+ * Escape scheme matches the existing _gc -> _hx_gc convention; idempotent. *)
+let local_ident s =
+  if Hashtbl.mem reserved_locals s
+     || matches_temp_family s
+     || starts_with_prefix "_esz_" s
+  then "_hx" ^ s
+  else ident s
+
 (* Convert Haxe path to C identifier (simple form, no escaping) *)
 let s_path (p, s) =
   match p with

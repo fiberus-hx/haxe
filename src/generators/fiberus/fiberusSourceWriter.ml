@@ -1742,6 +1742,12 @@ let write_closures (w : writer) (closures : tc_closure list) ~(debug_level : int
  * Method Thunk Generation (for FClosure / method-as-value)
  * ============================================================================ *)
 
+(* Thunk parameter name in the generated C: anonymous args get _argN, named
+ * ones go through local_ident so a user name can't collide with the thunk's
+ * own _c/_wgc/_wret declarations (e.g. a Haxe param named _c). *)
+let thunk_param_name i name =
+  if name = "" then Printf.sprintf "_arg%d" i else local_ident name
+
 (* Generate forward declarations for a method thunk *)
 let write_method_thunk_forward_decl (w : writer) (thunk : tc_method_thunk) : unit =
   (* Typed thunk forward declaration *)
@@ -1750,8 +1756,7 @@ let write_method_thunk_forward_decl (w : writer) (thunk : tc_method_thunk) : uni
   writef w " %s(FibClosure* _c" thunk.mth_thunk_name;
   List.iteri (fun i (name, typ) ->
     write w ", ";
-    let param_name = if name = "" then Printf.sprintf "_arg%d" i else name in
-    write_type_with_name w typ param_name
+    write_type_with_name w typ (thunk_param_name i name)
   ) thunk.mth_args;
   write w ");";
   newline w;
@@ -1770,8 +1775,7 @@ let write_method_thunk_typed (w : writer) (thunk : tc_method_thunk) : unit =
   writef w " %s(FibClosure* _c" thunk.mth_thunk_name;
   List.iteri (fun i (name, typ) ->
     write w ", ";
-    let param_name = if name = "" then Printf.sprintf "_arg%d" i else name in
-    write_type_with_name w typ param_name
+    write_type_with_name w typ (thunk_param_name i name)
   ) thunk.mth_args;
   write w ") {";
   newline w;
@@ -1785,8 +1789,7 @@ let write_method_thunk_typed (w : writer) (thunk : tc_method_thunk) : unit =
    * frame does not hold a bare managed pointer across the inner method call.
    * Names follow the actual parameter name (or _argN if anonymous). *)
   let managed = List.mapi (fun i (name, typ) ->
-    let pname = if name = "" then Printf.sprintf "_arg%d" i else name in
-    (i, pname, typ)
+    (i, thunk_param_name i name, typ)
   ) thunk.mth_args |> List.filter (fun (_, _, t) -> needs_gc_root t) in
   let frame_pushed = write_wrapper_gcframe_prologue w managed in
   write_wrapper_gcframe_publish w managed;
@@ -1816,7 +1819,7 @@ let write_method_thunk_typed (w : writer) (thunk : tc_method_thunk) : unit =
     writef w "))_this->clazz->vtable[%d])(_this" slot;
     List.iteri (fun i (name, _) ->
       write w ", ";
-      if name = "" then writef w "_arg%d" i else write w name
+      write w (thunk_param_name i name)
     ) thunk.mth_args;
     write w ");"
   | None ->
@@ -1839,7 +1842,7 @@ let write_method_thunk_typed (w : writer) (thunk : tc_method_thunk) : unit =
     end;
     List.iteri (fun i (name, _) ->
       if i > 0 then write w ", ";
-      if name = "" then writef w "_arg%d" i else write w name
+      write w (thunk_param_name i name)
     ) thunk.mth_args;
     write w ");"
   );

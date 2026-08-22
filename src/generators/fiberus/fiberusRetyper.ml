@@ -176,7 +176,7 @@ let coerce_to (expr : tc_expr) (target : tc_type) : tc_expr =
 (* Create a local variable reference *)
 let make_local (v : tvar) : tc_expr =
   let tc_type = tc_type_of v.v_type in
-  { cexpr = TCELocal (FiberusStrings.ident v.v_name); ctype = tc_type; cpos = null_pos; gc_roots = 0; pending_stmts = [] }
+  { cexpr = TCELocal (FiberusStrings.local_ident v.v_name); ctype = tc_type; cpos = null_pos; gc_roots = 0; pending_stmts = [] }
 
 (* Create a 'this' reference for a class *)
 let make_this (class_name : string) : tc_expr =

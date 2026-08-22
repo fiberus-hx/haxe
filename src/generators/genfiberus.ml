@@ -881,7 +881,7 @@ let gen_class_impl ctx c =
 					let thunk_name = Printf.sprintf "__%s_ctor_thunk" class_name in
 					let dyn_thunk_name = thunk_name ^ "_dyn" in
 					let filtered_args = filter_void_args f.tf_args in
-					let arg_types = List.map (fun (v, _) -> (ident v.v_name, tc_type_of v.v_type)) filtered_args in
+					let arg_types = List.map (fun (v, _) -> (local_ident v.v_name, tc_type_of v.v_type)) filtered_args in
 					let arg_count = List.length arg_types in
 					let thunk = {
 						mth_thunk_name = thunk_name;
@@ -1523,7 +1523,7 @@ let gen_header ctx com =
 						let conv_ctx = make_conv_ctx ctx in
 						(* Build _init args: this + constructor params *)
 						let ctor_args = List.map (fun (v, _) ->
-							{ fa_name = ident v.v_name; fa_type = tc_type_of v.v_type }
+							{ fa_name = local_ident v.v_name; fa_type = tc_type_of v.v_type }
 						) filtered_args in
 						(* Build init body: field assignments from constructor *)
 						let init_body = ref [] in
@@ -1556,7 +1556,7 @@ let gen_header ctx com =
 						fd_args = this_arg :: ctor_args; fd_body = final_init_body;
 						fd_static = true; fd_inline = true; fd_attrs = [] } in
 						(* Build _new: alloc + init + return *)
-						let arg_names = List.map (fun (v, _) -> ident v.v_name) filtered_args in
+						let arg_names = List.map (fun (v, _) -> local_ident v.v_name) filtered_args in
 						let arg_refs = List.map (fun n -> mk_expr (TCELocal n) TCVoid) arg_names in
 						let new_body = [
 							TCSRaw (Printf.sprintf "%s* this = gc_alloc_object_with_class(sizeof(%s), &%s_class);"
@@ -1575,7 +1575,7 @@ let gen_header ctx com =
 					end else begin
 						(* Non-simple: just forward declarations *)
 						let ctor_args = List.map (fun (v, _) ->
-							{ fa_name = ident v.v_name; fa_type = tc_type_of v.v_type }
+							{ fa_name = local_ident v.v_name; fa_type = tc_type_of v.v_type }
 						) filtered_args in
 						let arg_types = List.map (fun a -> a.fa_type) ctor_args in
 						let w = FiberusSourceWriter.create () in
@@ -1604,7 +1604,7 @@ let gen_header ctx com =
 				| Some { eexpr = TFunction f } ->
 					let filtered_args = filter_void_args f.tf_args in
 					let args = List.map (fun (v, _) ->
-						s_type_with_name ctx v.v_type (ident v.v_name)
+						s_type_with_name ctx v.v_type (local_ident v.v_name)
 					) filtered_args in
 					let args_str = if args = [] then "void" else String.concat ", " args in
 					let func_name = Printf.sprintf "%s_%s" (flat_path c.cl_path) (ident cf.cf_name) in
@@ -1619,7 +1619,7 @@ let gen_header ctx com =
 				| Some { eexpr = TFunction f } ->
 					let filtered_args = filter_void_args f.tf_args in
 					let args = List.map (fun (v, _) ->
-						s_type_with_name ctx v.v_type (ident v.v_name)
+						s_type_with_name ctx v.v_type (local_ident v.v_name)
 					) filtered_args in
 					let this_arg = Printf.sprintf "%s* this" (flat_path c.cl_path) in
 					let args_str = if args = [] then this_arg else this_arg ^ ", " ^ String.concat ", " args in

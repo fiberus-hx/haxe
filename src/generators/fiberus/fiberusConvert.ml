@@ -1400,7 +1400,7 @@ let rec convert_expr (ctx : conv_ctx) (e : texpr) : tc_expr =
   
   (* Local variable reference *)
   | TLocal v ->
-      let name = ident v.v_name in
+      let name = local_ident v.v_name in
       (* Check for C-type overrides (e.g. map iterators declared with concrete types) *)
       let vtype = match Hashtbl.find_opt ctx.var_type_overrides v.v_id with
         | Some override_type -> override_type
@@ -1762,7 +1762,7 @@ let rec convert_expr (ctx : conv_ctx) (e : texpr) : tc_expr =
       if then_expr.pending_stmts <> [] || else_expr.pending_stmts <> [] then begin
         let tmp = ctx.temp_counter in
         ctx.temp_counter <- ctx.temp_counter + 1;
-        let tmp_name = Printf.sprintf "_gc_tmp%d" tmp in
+        let tmp_name = Printf.sprintf "_tern%d" tmp in
         let tmp_decl = TCSVar { vd_name = tmp_name; vd_type = result_tc; vd_init = None; vd_static = false; vd_const = false; vd_volatile = false } in
         let then_assign = TCSExpr (mk_expr (TCEAssign (mk_expr (TCELocal tmp_name) result_tc, { then_expr with pending_stmts = [] })) result_tc) in
         let else_assign = TCSExpr (mk_expr (TCEAssign (mk_expr (TCELocal tmp_name) result_tc, { else_expr with pending_stmts = [] })) result_tc) in
@@ -1868,7 +1868,7 @@ let rec convert_expr (ctx : conv_ctx) (e : texpr) : tc_expr =
          site — uses _gc.name if the variable is in the enclosing GC frame.
          var_name: the bare name used inside the closure body for extraction. *)
       let captures = List.map (fun v ->
-        let name = ident v.v_name in
+        let name = local_ident v.v_name in
         let capture_expr =
           if ctx.in_gc_frame && gc_frame_has_var ctx name then
             Printf.sprintf "%s.%s" ctx.gc_frame_name name
@@ -1913,7 +1913,7 @@ let rec convert_expr (ctx : conv_ctx) (e : texpr) : tc_expr =
           | Some types -> List.nth types i
           | None -> tc_type_of v.v_type
         in
-        ({ fa_name = ident v.v_name; fa_type }, default_opt)
+        ({ fa_name = local_ident v.v_name; fa_type }, default_opt)
       ) f.tf_args in
       let args = List.map fst args_with_defaults in
       let cl_captures_list = List.mapi (fun i (_, name, typ) ->
@@ -2218,7 +2218,7 @@ and convert_binop_expr ctx op e1 e2 result_tc pos =
       | Type.TLocal v -> Hashtbl.mem ctx.stack_alloc_vars v.v_id
       | _ -> false) ->
       let v = (match e1.Type.eexpr with Type.TLocal v -> v | _ -> assert false) in
-      let name = ident v.v_name in
+      let name = local_ident v.v_name in
       let c = Hashtbl.find ctx.stack_alloc_vars v.v_id in
       let class_name = flat_path c.cl_path in
       let result_type = TCFibClass class_name in
@@ -3068,7 +3068,7 @@ and convert_binop_expr ctx op e1 e2 result_tc pos =
         (* RHS has pending_stmts -- must lower to if-statement form *)
         let tmp = ctx.temp_counter in
         ctx.temp_counter <- ctx.temp_counter + 1;
-        let tmp_name = Printf.sprintf "_gc_tmp%d" tmp in
+        let tmp_name = Printf.sprintf "_boolop%d" tmp in
         (* Default value: false for &&, true for || *)
         let default_val = match op with OpBoolAnd -> false | _ -> true in
         let tmp_decl = TCSVar { vd_name = tmp_name; vd_type = TCBool; vd_init = Some (mk_expr (TCEBool default_val) TCBool); vd_static = false; vd_const = false; vd_volatile = false } in
@@ -5140,7 +5140,7 @@ and extract_fiber_closure ctx arg =
       (* Convert captured variables to (capture_expr, var_name, type) triples.
          Use _gc.name for the capture expression when in a GC frame. *)
       let captures = List.map (fun v ->
-        let name = ident v.v_name in
+        let name = local_ident v.v_name in
         let capture_expr =
           if ctx.in_gc_frame && gc_frame_has_var ctx name then
             Printf.sprintf "%s.%s" ctx.gc_frame_name name
@@ -5152,7 +5152,7 @@ and extract_fiber_closure ctx arg =
       (* Convert function body with fiber_spawn context and GCFrame tracking.
        * Same pattern as regular closures — build GCFrame in the conversion phase. *)
       let args = List.map (fun (v, _) ->
-        { fa_name = ident v.v_name; fa_type = tc_type_of (Type.follow v.v_type) }
+        { fa_name = local_ident v.v_name; fa_type = tc_type_of (Type.follow v.v_type) }
       ) f.tf_args in
       let ret_type = tc_type_of (Type.follow f.tf_type) in
       let cl_captures_list = List.mapi (fun i (_, name, typ) ->
@@ -6898,7 +6898,7 @@ and convert_call ctx callee args result_tc pos =
  *)
 
 and convert_tvar_stmt (ctx : conv_ctx) (v : tvar) (init_opt : texpr option) : tc_stmt list =
-  let name = ident v.v_name in
+  let name = local_ident v.v_name in
   let vtype_raw = tc_type_of v.v_type in
   (* When the Haxe type is TAnon (e.g. Iterator<T> typedef) but the init expression
      is a map keys()/iterator() call, use the concrete C iterator type instead of FibDynamic.
@@ -7446,7 +7446,7 @@ and convert_stmt (ctx : conv_ctx) (e : texpr) : tc_stmt list =
           | _ -> TCCatchDynamic
         in
         {
-          catch_var = ident v.v_name;
+          catch_var = local_ident v.v_name;
           catch_type = ct;
           catch_kind = ck;
           catch_body = convert_stmt ctx catch_body;
@@ -7592,7 +7592,7 @@ and convert_stmt (ctx : conv_ctx) (e : texpr) : tc_stmt list =
 let convert_function ctx name func is_static class_name_opt =
   let ret_type = tc_type_of func.tf_type in
   let args = List.map (fun (v, _) ->
-    { fa_name = ident v.v_name; fa_type = tc_type_of v.v_type }
+    { fa_name = local_ident v.v_name; fa_type = tc_type_of v.v_type }
   ) func.tf_args in
   (* Add 'this' parameter for instance methods *)
   let args = match class_name_opt with
@@ -7723,7 +7723,7 @@ let convert_class_method ctx name (func : tfunc) is_static class_name =
   let ret_type = tc_type_of func.tf_type in
   let filtered_args = filter_void_args func.tf_args in
   let tc_args = List.map (fun (v, _) ->
-    { fa_name = ident v.v_name; fa_type = tc_type_of v.v_type }
+    { fa_name = local_ident v.v_name; fa_type = tc_type_of v.v_type }
   ) filtered_args in
   (* Add 'this' parameter for instance methods *)
   let fd_args = if is_static then tc_args
@@ -7746,7 +7746,7 @@ let convert_class_method ctx name (func : tfunc) is_static class_name =
    let initial_slots = ref [] in
   List.iter (fun (v, default_opt) ->
     let tc = tc_type_of v.v_type in
-    let vname = ident v.v_name in
+    let vname = local_ident v.v_name in
     if needs_gc_root tc then begin
       initial_slots := (vname, tc) :: !initial_slots;
       Hashtbl.replace frame_rooted_vars vname ();
@@ -8002,7 +8002,7 @@ let convert_constructor ctx (c : tclass) =
            else begin
             let filtered_args = filter_void_args func.tf_args in
             let tc_args = List.map (fun (v, _) ->
-              { fa_name = ident v.v_name; fa_type = tc_type_of v.v_type }
+              { fa_name = local_ident v.v_name; fa_type = tc_type_of v.v_type }
             ) filtered_args in
             let escape_result = analyze_function func in
             (* === _init function (GCFrame-based) ===
@@ -8017,7 +8017,7 @@ let convert_constructor ctx (c : tclass) =
             (* Collect GC-typed parameters as initial frame slots *)
             List.iter (fun (v, _) ->
               let tc = tc_type_of v.v_type in
-              let vname = ident v.v_name in
+              let vname = local_ident v.v_name in
               if needs_gc_root tc then begin
                 initial_slots := (vname, tc) :: !initial_slots;
                 Hashtbl.replace frame_rooted_vars vname ();
@@ -8164,7 +8164,7 @@ let convert_constructor ctx (c : tclass) =
             let gc_this_expr = mk_expr (TCEDot (mk_expr (TCELocal "_gc") TCVoid, "this")) this_tc in
             let arg_names = List.map (fun (v, _) ->
               let tc = tc_type_of v.v_type in
-              let vname = ident v.v_name in
+              let vname = local_ident v.v_name in
               if needs_gc_root tc then
                 mk_expr (TCEDot (mk_expr (TCELocal "_gc") TCVoid, vname)) tc
               else
@@ -8181,7 +8181,7 @@ let convert_constructor ctx (c : tclass) =
             new_frame_slots := ("this", this_tc) :: !new_frame_slots;
             List.iter (fun (v, _) ->
               let tc = tc_type_of v.v_type in
-              let vname = ident v.v_name in
+              let vname = local_ident v.v_name in
               new_frame_slots := (vname, tc) :: !new_frame_slots;
               new_param_inits := (vname, mk_expr (TCELocal vname) tc) :: !new_param_inits
             ) gc_param_args;
