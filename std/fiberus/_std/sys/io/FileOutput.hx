@@ -7,7 +7,8 @@ import fiberus.io.OpenFlags;
  * File writing stream using io_uring for non-blocking I/O.
  * All write operations suspend the calling fiber (not the OS thread).
  */
-@:coreApi
+// No @:coreApi: seek64/tell64 are fiberus-only extras, and core-type checking
+// rejects public fields that are not part of the core type.
 @:allow(sys.io.File)
 class FileOutput extends haxe.io.Output {
     var fd:Int;
@@ -33,10 +34,18 @@ class FileOutput extends haxe.io.Output {
     override public function writeBytes(s:haxe.io.Bytes, pos:Int, len:Int):Int {
         if (isClosed) throw haxe.io.Error.Custom("File is closed");
         if (len <= 0) return 0;
-        var n = FD.write(fd, s, pos, len);
-        if (n < 0) throw haxe.io.Error.Custom("Write error: errno " + (-n));
-        this.pos = haxe.Int64.add(this.pos, haxe.Int64.ofInt(n));
-        return n;
+        // loop: write(2) short-writes are legal (and it caps one call at
+        // 0x7ffff000 bytes) — a single FD.write silently truncated near-2GB
+        // saveBytes payloads
+        var done = 0;
+        while (done < len) {
+            var n = FD.write(fd, s, pos + done, len - done);
+            if (n < 0) throw haxe.io.Error.Custom("Write error: errno " + (-n));
+            if (n == 0) throw haxe.io.Error.Custom("Write error: wrote 0 bytes");
+            done += n;
+        }
+        this.pos = haxe.Int64.add(this.pos, haxe.Int64.ofInt(len));
+        return len;
     }
     
     override public function flush():Void {
@@ -56,23 +65,37 @@ class FileOutput extends haxe.io.Output {
      * Seek to position in file.
      */
     public function seek(p:Int, pos:FileSeek):Void {
+        seek64(haxe.Int64.ofInt(p), pos);
+    }
+
+    /**
+     * Seek to a 64-bit position (files past 2GB — the Int seek caps at 2^31-1).
+     */
+    public function seek64(p:haxe.Int64, pos:FileSeek):Void {
         if (isClosed) throw haxe.io.Error.Custom("File is closed");
         var whence = switch (pos) {
             case SeekBegin: OpenFlags.SEEK_SET;
             case SeekCur: OpenFlags.SEEK_CUR;
             case SeekEnd: OpenFlags.SEEK_END;
         };
-        var newPos = FD.lseek(fd, haxe.Int64.ofInt(p), whence);
+        var newPos = FD.lseek(fd, p, whence);
         if (haxe.Int64.compare(newPos, haxe.Int64.ofInt(0)) < 0) {
             throw haxe.io.Error.Custom("Seek error");
         }
         this.pos = newPos;
     }
-    
+
     /**
-     * Get current file position.
+     * Get current file position. Throws "Overflow" past 2GB — use tell64.
      */
     public function tell():Int {
         return haxe.Int64.toInt(pos);
+    }
+
+    /**
+     * Get current file position as 64 bits.
+     */
+    public function tell64():haxe.Int64 {
+        return pos;
     }
 }

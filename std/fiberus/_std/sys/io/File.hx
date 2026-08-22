@@ -89,10 +89,22 @@ class File {
     }
     
     /**
-     * Copy file from source to destination.
+     * Copy file from source to destination. Chunked — a whole-file Bytes
+     * caps at 2GB (Int32 length), and copies must work past that.
      */
     public static function copy(srcPath:String, dstPath:String):Void {
-        var bytes = getBytes(srcPath);
-        saveBytes(dstPath, bytes);
+        var input = read(srcPath, true);
+        var output = write(dstPath, true);
+        var buf = haxe.io.Bytes.alloc(8 * 1024 * 1024);
+        try {
+            while (true) {
+                var n = input.readBytes(buf, 0, buf.length); // throws Eof at end
+                if (n <= 0)
+                    break;
+                output.writeBytes(buf, 0, n);
+            }
+        } catch (_:haxe.io.Eof) {}
+        input.close();
+        output.close();
     }
 }
