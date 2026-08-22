@@ -28,9 +28,5 @@ package sys.io;
 extern class FileInput extends haxe.io.Input {
 	function seek(p:Int, pos:FileSeek):Void;
 	function tell():Int;
-	/** 64-bit seek — files past 2GB (fiberus extension). */
-	function seek64(p:haxe.Int64, pos:FileSeek):Void;
-	/** 64-bit tell — `tell()` throws past 2GB (fiberus extension). */
-	function tell64():haxe.Int64;
 	function eof():Bool;
 }
