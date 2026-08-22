@@ -5821,7 +5821,8 @@ and convert_call ctx callee args result_tc pos =
   | Some FiberusBuiltins.IFiberSpawnMany ->
       (match args with
       | [count_arg; body_arg; args_arg] ->
-          let count_expr = convert_expr ctx count_arg in
+          (* count is a raw C int; a Null<Int>-typed arg arrives boxed -- unbox. *)
+          let count_expr = coerce_to_type (convert_expr ctx count_arg) TCInt32 in
           let args_expr = convert_expr ctx args_arg in
           convert_fiber_spawn_many ctx count_expr body_arg args_expr pos
       | _ -> mk_expr_pos (TCERaw "/* Fiber.spawnMany: wrong args */") TCInt32 pos)
@@ -6272,6 +6273,16 @@ and convert_call ctx callee args result_tc pos =
            mk_expr_pos (TCERaw trampoline.cb_trampoline_name)
              (TCRaw (Printf.sprintf "void*")) pos
           | _ ->
+            (* Unbox FibDynamic args at typed extern params: Haxe lets Null<Int>
+               flow into an Int param (e.g. a Null<Int>/Int ternary unifies to
+               Null<Int>), but the C extern takes the raw scalar -- passing the
+               box verbatim is a C compile error. No-op when types match. *)
+            let target_tc = tc_type_of haxe_t in
+            let arg_expr =
+              if arg_expr.ctype = TCFibDynamic && target_tc <> TCFibDynamic then
+                coerce_to_type arg_expr target_tc
+              else arg_expr
+            in
             (* For non-callback args, coerce FibString* to const char* for extern C calls.
                C functions expect const char*, not FibString*. We use fib_string_data() to extract.
                Exception: if the native function name ends with "_safe", the function
