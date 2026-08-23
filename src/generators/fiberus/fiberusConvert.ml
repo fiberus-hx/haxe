@@ -7514,7 +7514,10 @@ and convert_stmt (ctx : conv_ctx) (e : texpr) : tc_stmt list =
             (value_exprs, body_stmts)
           ) sw.switch_cases in
           let default_stmts = Option.map (convert_stmt ctx) sw.switch_default in
-          cond_expr.pending_stmts @ [TCSSwitch { sw_expr = cond_expr; sw_cases = case_blocks; sw_default = default_stmts }]
+          (* Clear pending on sw_expr after hoisting: the writer's TCSSwitch
+             case also calls emit_pending_stmts, which would re-declare the
+             same _gc_tmp temps (duplicate C definitions). *)
+          cond_expr.pending_stmts @ [TCSSwitch { sw_expr = { cond_expr with pending_stmts = [] }; sw_cases = case_blocks; sw_default = default_stmts }]
         end else begin
           (* Non-integer switch (e.g. FibDynamic from enum params) - emit if/else chain
              with fib_dynamic_equals, mirroring the string switch pattern above *)
