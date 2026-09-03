@@ -8017,14 +8017,47 @@ let convert_constructor ctx (c : tclass) =
             let frame_rooted_vars = Hashtbl.create 16 in
             let param_inits = ref [] in
             let initial_slots = ref [] in
-            (* Collect GC-typed parameters as initial frame slots *)
-            List.iter (fun (v, _) ->
+            (* Collect GC-typed parameters as initial frame slots.
+               For optional parameters with non-null defaults, substitute the
+               default when the param is null at runtime — mirrors the closure
+               path (~1931) and the class-method path. Constructors previously
+               captured params RAW, so an omitted `?arg:T = default` arrived as
+               FibDynamic null and coerced to false/0/0.0 in the field assigns
+               (DebugShape.obb() rendered its wireframe=true boxes filled). *)
+            List.iter (fun (v, default_opt) ->
               let tc = tc_type_of v.v_type in
               let vname = local_ident v.v_name in
               if needs_gc_root tc then begin
                 initial_slots := (vname, tc) :: !initial_slots;
                 Hashtbl.replace frame_rooted_vars vname ();
-                param_inits := (vname, mk_expr (TCELocal vname) tc) :: !param_inits
+                let init_expr = mk_expr (TCELocal vname) tc in
+                let init_expr = match tc, default_opt with
+                | TCFibDynamic, Some { Type.eexpr = Type.TConst cst } when cst <> Type.TNull ->
+                    let boxed_default = match cst with
+                      | Type.TInt i -> Some (mk_expr (TCEBox (mk_expr (TCEInt i) TCInt32, TCBoxInt)) TCFibDynamic)
+                      | Type.TFloat fs -> Some (mk_expr (TCEBox (mk_expr (TCEFloat fs) TCFloat64, TCBoxFloat)) TCFibDynamic)
+                      | Type.TBool b -> Some (mk_expr (TCEBox (mk_expr (TCEBool b) TCBool, TCBoxBool)) TCFibDynamic)
+                      | Type.TString ss -> Some (mk_expr (TCEBox (mk_expr (TCEString ss) TCFibString, TCBoxString)) TCFibDynamic)
+                      | _ -> None
+                    in
+                    (match boxed_default with
+                     | Some bd ->
+                         let null_check = mk_expr (TCECall (TCTFunc "fib_dynamic_is_null", [init_expr])) TCBool in
+                         mk_expr (TCETernary (null_check, bd, init_expr)) TCFibDynamic
+                     | None -> init_expr)
+                | TCFibDynamic, Some default_e when (match default_e.Type.eexpr with Type.TConst Type.TNull -> false | _ -> true) ->
+                    let converted = convert_expr ctx default_e in
+                    let boxed = coerce_to_type converted TCFibDynamic in
+                    let null_check = mk_expr (TCECall (TCTFunc "fib_dynamic_is_null", [init_expr])) TCBool in
+                    mk_expr (TCETernary (null_check, boxed, init_expr)) TCFibDynamic
+                | TCFibEnum _, Some default_e when (match default_e.Type.eexpr with Type.TConst Type.TNull -> false | _ -> true) ->
+                    let converted = convert_expr ctx default_e in
+                    let index_field = mk_expr (TCERaw (vname ^ ".index")) TCInt32 in
+                    let null_check = mk_expr (TCEBinop (TCOpEq, index_field, mk_expr (TCEUnop (TCUNeg, mk_expr (TCEInt 1l) TCInt32)) TCInt32)) TCBool in
+                    mk_expr (TCETernary (null_check, converted, init_expr)) tc
+                | _ -> init_expr
+                in
+                param_inits := (vname, init_expr) :: !param_inits
               end
             ) filtered_args;
             (* Add 'this' *)
