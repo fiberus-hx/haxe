@@ -4,13 +4,17 @@
  * Wraps the C-level FibProcess API (process.h/process.c) which uses
  * vendored subprocess.h for child process management with pipes.
  *
- * Pipe I/O is performed via read()/write() syscalls in GC-safe zones,
- * so blocking on pipe reads won't stall the GC stop-the-world.
+ * Pipe I/O goes through fiberus.io.FD on the raw pipe fds (io_uring): a
+ * read on an empty pipe or a write on a full one parks the FIBER, the
+ * carrier thread keeps running other fibers. exitCode(true) parks on a
+ * pidfd the same way. Fds are looked up per call (fib_process_fd) — stdin's
+ * fd is closed by close() and by the exit wait.
  */
 
 package sys.io;
 
 import fiberus.FibProcessPtr;
+import fiberus.io.FD;
 
 private class ProcessInput extends haxe.io.Input {
 	var proc:FibProcessPtr;
@@ -33,19 +37,16 @@ private class ProcessInput extends haxe.io.Input {
 		if (len <= 0)
 			return 0;
 
-		var data = s.getData();
-		var result:Int;
-		if (isStdout) {
-			result = untyped __fiberus__("fib_process_read_stdout(", proc, ", (char*)fib_bytes_data(", data, ") + ", pos, ", ", len, ")");
-		} else {
-			result = untyped __fiberus__("fib_process_read_stderr(", proc, ", (char*)fib_bytes_data(", data, ") + ", pos, ", ", len, ")");
-		}
-
-		if (result < 0)
+		var which = isStdout ? 1 : 2;
+		var fd:Int = untyped __fiberus__("fib_process_fd(", proc, ", ", which, ")");
+		if (fd < 0)
+			throw haxe.io.Error.Custom("Process pipe closed");
+		var n = FD.read(fd, s, pos, len);
+		if (n < 0)
+			throw haxe.io.Error.Custom("Read error: errno " + (-n));
+		if (n == 0)
 			throw new haxe.io.Eof();
-		if (result == 0)
-			throw new haxe.io.Eof();
-		return result;
+		return n;
 	}
 }
 
@@ -70,12 +71,13 @@ private class ProcessOutput extends haxe.io.Output {
 		if (len <= 0)
 			return 0;
 
-		var data = s.getData();
-		var result:Int = untyped __fiberus__("fib_process_write_stdin(", proc, ", (const char*)fib_bytes_data(", data, ") + ", pos, ", ", len, ")");
-
-		if (result < 0)
-			throw new haxe.io.Eof();
-		return result;
+		var fd:Int = untyped __fiberus__("fib_process_fd(", proc, ", 0)");
+		if (fd < 0)
+			throw haxe.io.Error.Custom("Process stdin closed");
+		var n = FD.write(fd, s, pos, len);
+		if (n < 0)
+			throw haxe.io.Error.Custom("Write error: errno " + (-n));
+		return n;
 	}
 }
 
