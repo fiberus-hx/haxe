@@ -73,12 +73,24 @@ class FileSystem {
     }
     
     /**
-     * Create a directory.
+     * Create a directory. Recursive per the Haxe std contract: missing parents
+     * are created and an already existing directory is not an error (same
+     * walk as the hl/cpp std implementations).
      */
     public static function createDirectory(path:String):Void {
-        var ret:Int = untyped __fiberus__("mkdir(fib_string_data(", path, "), 0755)");
-        if (ret != 0) {
-            throw haxe.io.Error.Custom("Failed to create directory: " + path);
+        var path = haxe.io.Path.addTrailingSlash(path);
+        var _p = null;
+        var parts = [];
+        while (path != (_p = haxe.io.Path.directory(path))) {
+            parts.unshift(path);
+            path = _p;
+        }
+        for (part in parts) {
+            if (exists(part)) continue;
+            var ret:Int = untyped __fiberus__("mkdir(fib_string_data(", part, "), 0755)");
+            if (ret != 0) {
+                throw haxe.io.Error.Custom("Failed to create directory: " + part);
+            }
         }
     }
     
