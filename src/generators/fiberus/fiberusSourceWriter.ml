@@ -567,31 +567,50 @@ and write_expr_kind (w : writer) (ek : tc_expr_kind) (t : tc_type) : unit =
       write_expr w e;
       writef w ", &%s_class)" cls
   | TCEAnonObject (fields, heap_alloc) ->
-      (* Use numbered helper macro to create anonymous object.
-       * FIB_ANON_NEW_N uses stack-allocated compound literals (temporary use only).
-       * FIB_ANON_HEAP_N uses malloc'd nodes (for long-lived storage in fields/variables). *)
       let n = List.length fields in
-      let prefix = if heap_alloc then "FIB_ANON_HEAP" else "FIB_ANON_NEW" in
-      if n = 0 then
-        writef w "%s_0()" prefix
-      else begin
-        writef w "%s_%d(" prefix n;
-        let first = ref true in
-        List.iter (fun (name, value) ->
-          if not !first then write w ", ";
-          first := false;
-          writef w "\"%s\", " (FiberusStrings.escape_string name);
-          (* Parenthesize the value: FIB_ANON_HEAP_N / FIB_ANON_NEW_N are macros, so a
-             value that renders with a top-level comma — e.g. a boxed class-ref
-             FibDynamic compound literal `(FibDynamic){ .type = .., .data = .. }` —
-             would otherwise be split into extra macro args ("passed N+1 arguments,
-             but takes just N"). Parens protect the internal commas; any C expression
-             can be parenthesized. *)
-          write w "(";
-          write_expr w value;
+      if heap_alloc then begin
+        (* Heap literal: parallel compound-literal arrays into fib_anon_from_values,
+           one runtime entry for every field count. The per-arity FIB_ANON_HEAP_N
+           macros capped literals at 16 fields (a 17th was a C "invalid initializer")
+           and only rooted 16 values across the alloc. The runtime roots the values
+           itself, like fib_array_from_values. *)
+        if n = 0 then
+          write w "fib_anon_new()"
+        else begin
+          write w "fib_anon_from_values((const char* const[]){";
+          List.iteri (fun i (name, _) ->
+            if i > 0 then write w ", ";
+            writef w "\"%s\"" (FiberusStrings.escape_string name)
+          ) fields;
+          write w "}, (FibDynamic[]){";
+          List.iteri (fun i (_, value) ->
+            if i > 0 then write w ", ";
+            write_expr w value
+          ) fields;
+          writef w "}, %d)" n
+        end
+      end else begin
+        (* FIB_ANON_NEW_N uses stack-allocated compound literals (temporary use only). *)
+        if n = 0 then
+          write w "FIB_ANON_NEW_0()"
+        else begin
+          writef w "FIB_ANON_NEW_%d(" n;
+          let first = ref true in
+          List.iter (fun (name, value) ->
+            if not !first then write w ", ";
+            first := false;
+            writef w "\"%s\", " (FiberusStrings.escape_string name);
+            (* Parenthesize the value: FIB_ANON_NEW_N is a macro, so a value that
+               renders with a top-level comma — e.g. a boxed class-ref FibDynamic
+               compound literal `(FibDynamic){ .type = .., .data = .. }` — would
+               otherwise be split into extra macro args ("passed N+1 arguments,
+               but takes just N"). Parens protect the internal commas. *)
+            write w "(";
+            write_expr w value;
+            write w ")"
+          ) fields;
           write w ")"
-        ) fields;
-        write w ")"
+        end
       end
   
   (* String operations *)
