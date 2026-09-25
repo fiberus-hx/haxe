@@ -386,6 +386,7 @@ and tc_class_meta = {
   cm_super: string option;                  (* Parent class C name, or None *)
   cm_mark_func: string option;              (* Mark function name, or None *)
   cm_tostring_func: string option;          (* toString function name, or None *)
+  cm_destruct: (string * string * string) option; (* @:fiberusDestruct: (owner C name, field, C free fn) *)
   cm_vtable_name: string option;            (* Vtable variable name, or None *)
   cm_vtable_size: int;
   cm_ivtable_name: string option;           (* Interface vtable variable name, or None *)

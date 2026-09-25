@@ -236,6 +236,20 @@ let rec find_tostring_func (c : tclass) : string option =
     | Some (parent, _) -> find_tostring_func parent
     | None -> None
 
+(* @:fiberusDestruct("field", "cFreeFn") on the class or its nearest ancestor ->
+   (owner C name, field, free fn). The owner emits Owner_destruct (frees the raw
+   C pointer in `field`); subclasses point their FibClass.destruct at it. The
+   Haxe ctor must call gc_register_finalizable(this) for the destructor to run. *)
+let rec find_destruct (c : tclass) : (string * string * string) option =
+  match List.find_opt (fun (m, _, _) -> m = Meta.Custom ":fiberusDestruct") c.cl_meta with
+  | Some (_, [(Ast.EConst (Ast.String (field, _)), _); (Ast.EConst (Ast.String (fn, _)), _)], _) ->
+    Some (flat_path c.cl_path, field, fn)
+  | Some _ -> failwith ("@:fiberusDestruct on " ^ s_type_path c.cl_path ^ " expects (\"field\", \"cFreeFn\")")
+  | None ->
+    match c.cl_super with
+    | Some (parent, _) -> find_destruct parent
+    | None -> None
+
 let gen_class_meta (c : tclass) (class_id : int) (vtable_size : int) : tc_class_meta =
   let class_name = flat_path c.cl_path in
   let super_name = match c.cl_super with
@@ -257,6 +271,7 @@ let gen_class_meta (c : tclass) (class_id : int) (vtable_size : int) : tc_class_
     cm_super = super_name;
     cm_mark_func = mark_func;
     cm_tostring_func = tostring_func;
+    cm_destruct = find_destruct c;
     cm_vtable_name = if vtable_size > 0 then Some (class_name ^ "_vtable") else None;
     cm_vtable_size = vtable_size;
     cm_ivtable_name = None;  (* Populated by genfiberus.ml ivtable generation *)

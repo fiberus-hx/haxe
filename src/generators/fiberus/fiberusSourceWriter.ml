@@ -1385,6 +1385,15 @@ let write_decl (w : writer) (d : tc_decl) : unit =
         newline w;
         newline w
       end);
+      (* @:fiberusDestruct owner: free the raw C pointer. Runs from the GC
+         finalizer (possibly on the bgfin thread) — pure C free only. *)
+      (match cm.cm_destruct with
+      | Some (owner, field, fn) when owner = cm.cm_var_name ->
+        writef w "void %s_destruct(FibObject* o) { %s* s = (%s*)o; if (s->%s) { %s(s->%s); s->%s = NULL; } }"
+          owner owner owner field fn field field;
+        newline w;
+        newline w
+      | _ -> ());
       writef w "FibClass %s_class = " cm.cm_var_name;
       with_block w (fun () ->
         writef w ".name = \"%s\"," cm.cm_name;
@@ -1403,7 +1412,9 @@ let write_decl (w : writer) (d : tc_decl) : unit =
         newline w;
         write w ".construct = NULL,";
         newline w;
-        write w ".destruct = NULL,";
+        (match cm.cm_destruct with
+        | Some (owner, _, _) -> writef w ".destruct = %s_destruct," owner
+        | None -> write w ".destruct = NULL,");
         newline w;
         write w ".staticFields = NULL,";
         newline w;

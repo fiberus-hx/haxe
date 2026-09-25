@@ -12,11 +12,13 @@ package haxe;
 
 @:coreApi
 @:deprecated('haxe.Utf8 is deprecated. Use UnicodeString instead.')
+@:fiberusDestruct("__b", "fib_strbuf_free")
 class Utf8 {
 	var __b:fiberus.FibStringBufPtr;
 
 	public function new(?size:Int):Void {
 		__b = untyped __fiberus__("fib_strbuf_new()");
+		untyped __fiberus__("gc_register_finalizable(", this, ")");
 	}
 
 	public function addChar(c:Int):Void {

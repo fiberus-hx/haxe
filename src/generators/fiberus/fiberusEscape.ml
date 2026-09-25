@@ -38,7 +38,11 @@ let can_stack_alloc_class (c : tclass) : bool =
      leaving a dangling field. Route such classes through normal heap allocation
      instead, where the marker dispatches markFunc transparently.
      Ported from fiberus-gc-rework-4 commit 2d2e2302d. *)
-  not (FiberusGenClass.needs_mark_function c)
+  not (FiberusGenClass.needs_mark_function c) &&
+  (* Must not own C memory freed by a GC finalizer: a stack object sits in no
+     GC block, so gc_register_finalizable is a no-op and the side buffer leaks
+     (StringBuf, 2026-09-25). *)
+  not (Meta.has (Meta.Custom ":fiberusDestruct") c.cl_meta)
 
 (* Analyze a function and return a set of variable IDs that can be stack-allocated *)
 let analyze_escapes (f : tfunc) : (int, tclass) Hashtbl.t =

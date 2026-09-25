@@ -7,6 +7,7 @@
  */
 
 @:coreApi
+@:fiberusDestruct("b", "fib_strbuf_free")
 class StringBuf {
 	var b:fiberus.FibStringBufPtr;
 
@@ -14,6 +15,7 @@ class StringBuf {
 
 	public function new():Void {
 		b = untyped __fiberus__("fib_strbuf_new()");
+		untyped __fiberus__("gc_register_finalizable(", this, ")");
 	}
 
 	function get_length():Int {

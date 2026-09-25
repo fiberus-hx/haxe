@@ -953,6 +953,7 @@ let gen_class_impl ctx c =
 			cm_super = (match c.cl_super with Some (p, _) -> Some (flat_path p.cl_path) | None -> None);
 			cm_mark_func = if has_mark_func then Some (class_name ^ "_mark") else None;
 			cm_tostring_func = tostring_func;
+			cm_destruct = FiberusGenClass.find_destruct c;
 			cm_vtable_name = if vtable_size > 0 then Some (class_name ^ "_vtable") else None;
 			cm_vtable_size = vtable_size;
 			cm_ivtable_name = !ivtable_name_ref;
@@ -1377,7 +1378,12 @@ let gen_header ctx com =
 				(* Only non-extern classes have FibClass metadata *)
 				if not (has_class_flag c CExtern) then begin
 					print ctx "extern FibClass %s_class;" (flat_path c.cl_path);
-					newline ctx
+					newline ctx;
+					(match FiberusGenClass.find_destruct c with
+					| Some (owner, _, _) when owner = flat_path c.cl_path ->
+						print ctx "void %s_destruct(FibObject* o);" owner;
+						newline ctx
+					| _ -> ())
 				end
 			end
 		| TEnumDecl e ->

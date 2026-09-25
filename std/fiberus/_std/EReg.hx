@@ -29,7 +29,7 @@
  * The 'g' (global) modifier is handled at the Haxe level only, as pcre2
  * has no concept of global matching.
  */
-@:coreApi class EReg {
+@:coreApi @:fiberusDestruct("r", "fib_ereg_free") class EReg {
 	var r:fiberus.FibERegPtr;
 	var last:String;
 	var global:Bool;
@@ -40,6 +40,7 @@
 		if (global)
 			opt = a.join("");
 		this.r = untyped __fiberus__("fib_ereg_new(", r, ", ", opt, ")");
+		untyped __fiberus__("gc_register_finalizable(", this, ")");
 	}
 
 	public function match(s:String):Bool {
@@ -55,7 +56,7 @@
 		if (last == null) throw "EReg::matched";
 		var ncaptures:Int = untyped __fiberus__("fib_ereg_capture_count(", r, ")");
 		if (n < 0 || n >= ncaptures) throw "EReg::matched";
-		return untyped __fiberus__("fib_ereg_matched(", r, ", ", n, ")");
+		return untyped __fiberus__("fib_ereg_matched(", r, ", ", last, ", ", n, ")");
 	}
 
 	public function matchedLeft():String {
@@ -70,8 +71,8 @@
 	}
 
 	public function matchedPos():{pos:Int, len:Int} {
-		var pos:Int = untyped __fiberus__("fib_ereg_matched_start(", r, ", 0)");
-		var len:Int = untyped __fiberus__("fib_ereg_matched_len(", r, ", 0)");
+		var pos:Int = untyped __fiberus__("fib_ereg_matched_start(", r, ", ", last, ", 0)");
+		var len:Int = untyped __fiberus__("fib_ereg_matched_len(", r, ", ", last, ", 0)");
 		return {pos: pos, len: len};
 	}
 
@@ -102,8 +103,8 @@
 			var matched:Bool = untyped __fiberus__("fib_ereg_match(", r, ", ", s, ", ", pos, ", ", effLen, ")");
 			if (!matched)
 				break;
-			var mpos:Int = untyped __fiberus__("fib_ereg_matched_start(", r, ", 0)");
-			var mlen:Int = untyped __fiberus__("fib_ereg_matched_len(", r, ", 0)");
+			var mpos:Int = untyped __fiberus__("fib_ereg_matched_start(", r, ", ", s, ", 0)");
+			var mlen:Int = untyped __fiberus__("fib_ereg_matched_len(", r, ", ", s, ", 0)");
 			if (mlen == 0 && !first) {
 				if (mpos == s.length)
 					break;
@@ -130,8 +131,8 @@
 			var matched:Bool = untyped __fiberus__("fib_ereg_match(", r, ", ", s, ", ", pos, ", ", effLen, ")");
 			if (!matched)
 				break;
-			var mpos:Int = untyped __fiberus__("fib_ereg_matched_start(", r, ", 0)");
-			var mlen:Int = untyped __fiberus__("fib_ereg_matched_len(", r, ", 0)");
+			var mpos:Int = untyped __fiberus__("fib_ereg_matched_start(", r, ", ", s, ", 0)");
+			var mlen:Int = untyped __fiberus__("fib_ereg_matched_len(", r, ", ", s, ", 0)");
 			if (mlen == 0 && !first) {
 				if (mpos == s.length)
 					break;
@@ -157,12 +158,12 @@
 					// 1...9
 					if (c >= 49 && c <= 57) {
 						var gn = c - 48;
-						var gpos:Int = untyped __fiberus__("fib_ereg_matched_start(", r, ", ", gn, ")");
+						var gpos:Int = untyped __fiberus__("fib_ereg_matched_start(", r, ", ", s, ", ", gn, ")");
 						if (gpos < 0) {
 							b.add("$");
 							b.add(k);
 						} else {
-							var glen:Int = untyped __fiberus__("fib_ereg_matched_len(", r, ", ", gn, ")");
+							var glen:Int = untyped __fiberus__("fib_ereg_matched_len(", r, ", ", s, ", ", gn, ")");
 							b.addSub(s, gpos, glen);
 							b.addSub(k, 1, k.length - 1);
 						}
@@ -192,8 +193,8 @@
 				buf.add(s.substr(offset));
 				break;
 			}
-			var mpos:Int = untyped __fiberus__("fib_ereg_matched_start(", r, ", 0)");
-			var mlen:Int = untyped __fiberus__("fib_ereg_matched_len(", r, ", 0)");
+			var mpos:Int = untyped __fiberus__("fib_ereg_matched_start(", r, ", ", s, ", 0)");
+			var mlen:Int = untyped __fiberus__("fib_ereg_matched_len(", r, ", ", s, ", 0)");
 			buf.add(s.substr(offset, mpos - offset));
 			buf.add(f(this));
 			if (mlen == 0) {
