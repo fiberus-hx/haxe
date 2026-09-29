@@ -30,13 +30,32 @@ class FileSystem {
     }
     
     /**
-     * Get file statistics.
-     * TODO: Date.fromTime() codegen issue - see TODO.md
+     * Get file statistics (follows symlinks, like the other targets). One fstat on an opened
+     * path; the fields come back as 11 doubles in one buffer (an inline C expression yields one
+     * value), times in ms with the nanosecond part kept.
      */
     public static function stat(path:String):FileStat {
-        throw haxe.io.Error.Custom("stat() not yet implemented - Date codegen issue");
-        // Unreachable but needed for codegen - return empty FibDynamic
-        return untyped __fiberus__("fib_anon_new()");
+        var fd = FD.open(path, OpenFlags.O_RDONLY, 0);
+        if (fd < 0)
+            throw haxe.io.Error.Custom("stat: cannot open " + path + " (errno " + (-fd) + ")");
+        var raw:haxe.io.BytesData = untyped __fiberus__("({ struct stat st; FibBytesData* out = NULL; if (fib_io_fstat(", fd, ", &st) == 0) { double v[11] = { (double)st.st_gid, (double)st.st_uid, (double)st.st_atim.tv_sec * 1000.0 + st.st_atim.tv_nsec / 1e6, (double)st.st_mtim.tv_sec * 1000.0 + st.st_mtim.tv_nsec / 1e6, (double)st.st_ctim.tv_sec * 1000.0 + st.st_ctim.tv_nsec / 1e6, (double)st.st_size, (double)st.st_dev, (double)st.st_ino, (double)st.st_nlink, (double)st.st_rdev, (double)st.st_mode }; out = fib_bytes_from_data((const uint8_t*)v, sizeof v); } out; })");
+        FD.close(fd);
+        if (raw == null)
+            throw haxe.io.Error.Custom("stat: fstat failed for " + path);
+        var b = haxe.io.Bytes.ofData(raw);
+        return {
+            gid: Std.int(b.getDouble(0)),
+            uid: Std.int(b.getDouble(8)),
+            atime: Date.fromTime(b.getDouble(16)),
+            mtime: Date.fromTime(b.getDouble(24)),
+            ctime: Date.fromTime(b.getDouble(32)),
+            size: Std.int(b.getDouble(40)),
+            dev: Std.int(b.getDouble(48)),
+            ino: Std.int(b.getDouble(56)),
+            nlink: Std.int(b.getDouble(64)),
+            rdev: Std.int(b.getDouble(72)),
+            mode: Std.int(b.getDouble(80)),
+        };
     }
     
     /**
