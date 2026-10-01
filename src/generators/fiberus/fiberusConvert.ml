@@ -1723,23 +1723,21 @@ let rec convert_expr (ctx : conv_ctx) (e : texpr) : tc_expr =
       let else_expr_raw = convert_expr ctx eelse in
       let then_tc = then_expr_raw.ctype in
       let else_tc = else_expr_raw.ctype in
-      (* Coerce branches to same type if one is FibDynamic *)
+      (* Coerce branches to same type if one is FibDynamic. Boxing goes through
+         coerce_to_type so a branch's pending_stmts (hoisted concat temps) survive
+         and force the if-lowering below; a bare TCEBox dropped them -> the arm
+         read a never-assigned temp (NULL). *)
+      let boxd e = coerce_to_type e TCFibDynamic in
       let then_expr, else_expr, result_tc = 
         if then_tc = TCFibDynamic && else_tc <> TCFibDynamic then
-          (then_expr_raw, mk_expr (TCEBox (else_expr_raw, box_kind_of_type else_tc)) TCFibDynamic, TCFibDynamic)
+          (then_expr_raw, boxd else_expr_raw, TCFibDynamic)
         else if else_tc = TCFibDynamic && then_tc <> TCFibDynamic then
-          (mk_expr (TCEBox (then_expr_raw, box_kind_of_type then_tc)) TCFibDynamic, else_expr_raw, TCFibDynamic)
+          (boxd then_expr_raw, else_expr_raw, TCFibDynamic)
         else if tc = TCFibDynamic then
           (* Both branches concrete but the ternary is used where FibDynamic is expected
              (e.g. Std.string(cond ? 12 : x)). Box each non-dynamic branch so the C value
              is a real FibDynamic; otherwise a consumer dispatching on TCFibDynamic
              (Std.string -> fib_dynamic_to_string) is handed a raw int -> C type error. *)
-          let boxd e =
-            if e.ctype = TCFibDynamic then e
-            else
-              let b = mk_expr (TCEBox (e, box_kind_of_type e.ctype)) TCFibDynamic in
-              if e.pending_stmts <> [] then { b with pending_stmts = e.pending_stmts; gc_roots = e.gc_roots } else b
-          in
           (boxd then_expr_raw, boxd else_expr_raw, TCFibDynamic)
         else if then_tc = TCFibDynamic && else_tc = TCFibDynamic && tc <> TCFibDynamic && tc <> TCVoid then
           (* Both branches FibDynamic but the if-expression's Haxe type is concrete
