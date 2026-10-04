@@ -2821,9 +2821,21 @@ and convert_binop_expr ctx op e1 e2 result_tc pos =
       let e1_expr = convert_expr ctx e1 in
       let e2_expr = convert_expr ctx e2 in
       if e1_expr.ctype = TCFibDynamic || e2_expr.ctype = TCFibDynamic then begin
-        let target_tc = if e1_expr.ctype <> TCFibDynamic then e1_expr.ctype
+        (* A boxed Null<Float> against an integer must compare as Float —
+           unboxing to the concrete side's Int truncated 0.32 to 0 (CSS
+           animations under 1 s never started: `duration != 0` was false). *)
+        let nullable_float e = match follow e.etype with
+          | TAbstract ({ a_path = ([], "Null") }, [inner]) ->
+              (match follow inner with TAbstract ({ a_path = ([], "Float") }, _) -> true | _ -> false)
+          | TAbstract ({ a_path = ([], "Float") }, _) -> true
+          | _ -> false in
+        let promote tc = match tc with
+          | TCInt32 | TCInt64 when (e1_expr.ctype = TCFibDynamic && nullable_float e1)
+                                || (e2_expr.ctype = TCFibDynamic && nullable_float e2) -> TCFloat64
+          | tc -> tc in
+        let target_tc = promote (if e1_expr.ctype <> TCFibDynamic then e1_expr.ctype
                         else if e2_expr.ctype <> TCFibDynamic then e2_expr.ctype
-                        else TCInt32 in
+                        else TCInt32) in
         let e1_ex = extract_fib_dynamic e1_expr target_tc in
         let e2_ex = extract_fib_dynamic e2_expr target_tc in
         let c_op = convert_binop op in
@@ -2879,9 +2891,21 @@ and convert_binop_expr ctx op e1 e2 result_tc pos =
       let e1_expr = convert_expr ctx e1 in
       let e2_expr = convert_expr ctx e2 in
       if e1_expr.ctype = TCFibDynamic || e2_expr.ctype = TCFibDynamic then begin
-        let target_tc = if e1_expr.ctype <> TCFibDynamic then e1_expr.ctype
+        (* A boxed Null<Float> against an integer must compare as Float —
+           unboxing to the concrete side's Int truncated 0.32 to 0 (CSS
+           animations under 1 s never started: `duration != 0` was false). *)
+        let nullable_float e = match follow e.etype with
+          | TAbstract ({ a_path = ([], "Null") }, [inner]) ->
+              (match follow inner with TAbstract ({ a_path = ([], "Float") }, _) -> true | _ -> false)
+          | TAbstract ({ a_path = ([], "Float") }, _) -> true
+          | _ -> false in
+        let promote tc = match tc with
+          | TCInt32 | TCInt64 when (e1_expr.ctype = TCFibDynamic && nullable_float e1)
+                                || (e2_expr.ctype = TCFibDynamic && nullable_float e2) -> TCFloat64
+          | tc -> tc in
+        let target_tc = promote (if e1_expr.ctype <> TCFibDynamic then e1_expr.ctype
                         else if e2_expr.ctype <> TCFibDynamic then e2_expr.ctype
-                        else TCFibDynamic in
+                        else TCFibDynamic) in
         if target_tc = TCFibDynamic then begin
           (* Both sides are FibDynamic — use fib_dynamic_equals for proper type-aware comparison *)
           let eq_call = mk_expr_pos (TCECall (TCTFunc "fib_dynamic_equals", [e1_expr; e2_expr])) TCBool pos in
