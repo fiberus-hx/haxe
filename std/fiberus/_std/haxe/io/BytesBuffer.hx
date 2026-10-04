@@ -23,8 +23,7 @@ class BytesBuffer {
 
 	public inline function add(src:Bytes):Void {
 		var b2 = src.getData();
-		for (i in 0...src.length)
-			b.push(b2[i]);
+		untyped __fiberus__("fib_bytes_push_range(", b, ", fib_bytes_data(", b2, "), fib_bytes_length(", b2, "))");
 	}
 
 	public inline function addString(v:String, ?encoding:Encoding):Void {
@@ -56,8 +55,7 @@ class BytesBuffer {
 			throw Error.OutsideBounds;
 
 		var b2 = src.getData();
-		for (i in pos...pos + len)
-			b.push(b2[i]);
+		untyped __fiberus__("fib_bytes_push_range(", b, ", fib_bytes_data(", b2, ") + ", pos, ", (size_t)", len, ")");
 	}
 
 	public function getBytes():Bytes {
