@@ -1952,10 +1952,10 @@ let gen_runtime_globals gc_roots =
 	Buffer.add_string buf "\tif (f) fib_tracy_suspend_zones(f);\n";
 	Buffer.add_string buf "#endif\n";
 	Buffer.add_string buf "\tif (f && f->exc_stack_top > 0) {\n";
-	Buffer.add_string buf "\t\tlongjmp(*(jmp_buf*)f->exc_stack[--f->exc_stack_top], 1);\n";
+	Buffer.add_string buf "\t\tFIB_LONGJMP(*(jmp_buf*)f->exc_stack[--f->exc_stack_top], 1);\n";
 	Buffer.add_string buf "\t} else if (_fib_tls_exc_stack_top > 0) {\n";
 	Buffer.add_string buf "\t\t/* Fallback to thread-local stack when no fiber context */\n";
-	Buffer.add_string buf "\t\tlongjmp(*_fib_tls_exc_stack[--_fib_tls_exc_stack_top], 1);\n";
+	Buffer.add_string buf "\t\tFIB_LONGJMP(*_fib_tls_exc_stack[--_fib_tls_exc_stack_top], 1);\n";
 	Buffer.add_string buf "\t} else {\n";
 	(* Convert the exception to its string representation via the runtime
 	 * helper.  For haxe.Exception subclasses this dispatches to the
