@@ -432,13 +432,15 @@ let element_type_of_array_kind = function
 let gc_save_count ctx = ctx.gc_local_count
 
 (* Mark non-GC-type variable declarations as volatile when a sibling statement
- * is a TCSTry. This is necessary because FIB_TRY expands to setjmp, and the
- * C standard says local variables modified between setjmp and longjmp have
- * indeterminate values unless declared volatile. GC-type variables are exempt
- * because they are accessed through the GCFrame struct (_gc.varname), which
- * forces memory access and prevents register caching. *)
+ * is or contains (nested in a loop/if/block) a TCSTry. This is necessary
+ * because FIB_TRY expands to setjmp, and the C standard says local variables
+ * modified between setjmp and longjmp have indeterminate values unless
+ * declared volatile. A var declared outside a loop and changed in it before
+ * an inner try is the same hazard (was missed: siblings only). GC-type
+ * variables are exempt because they are accessed through the GCFrame struct
+ * (_gc.varname), which forces memory access and prevents register caching. *)
 let mark_volatile_for_try (stmts : tc_stmt list) : tc_stmt list =
-  let has_try = List.exists (function TCSTry _ -> true | _ -> false) stmts in
+  let has_try = stmts_exist (function TCSTry _ -> true | _ -> false) stmts in
   if not has_try then stmts
   else
     List.map (function
@@ -492,14 +494,20 @@ let coerce_to_type expr target_tc =
           (* Generic -> Specialized: must convert elements (FibDynamic -> typed).
              This happens when generic functions like Lambda.array return FibArray
              but the Haxe type says Array<Int> etc. *)
+          (* A plain cast made the typed accessors read FibDynamic cells as
+             raw int/double. The runtime converters return an array that
+             already has the target class as-is (identity kept). *)
           let func_name = match tgt_kind with
             | TCArrInt -> "fib_array_to_int_array"
-            | _ -> "" (* Other specializations not yet supported -- fall back to cast *)
+            | TCArrFloat -> "fib_array_to_float_array"
+            | TCArrBool -> "fib_array_to_bool_array"
+            | TCArrUInt8 -> "fib_array_to_uint8_array"
+            | TCArrInt64 -> "fib_array_to_int64_array"
+            | TCArrUInt64 -> "fib_array_to_uint64_array"
+            | TCArrFloat32 -> "fib_array_to_float32_array"
+            | TCArrGeneric -> assert false
           in
-          if func_name <> "" then
-            mk_expr (TCECall (TCTFunc func_name, [expr])) target_tc
-          else
-            mk_expr (TCECast (target_tc, expr)) target_tc
+          mk_expr (TCECall (TCTFunc func_name, [expr])) target_tc
         else
           (* Specialized -> Generic or different specializations:
              pointer cast suffices (header is layout-compatible). *)
@@ -1750,6 +1758,14 @@ let rec convert_expr (ctx : conv_ctx) (e : texpr) : tc_expr =
           let then_c = coerce_to_type then_expr_raw tc in
           let else_c = coerce_to_type else_expr_raw tc in
           (then_c, else_c, then_c.ctype)
+        else if (match tc with TCFibArray k -> k <> TCArrGeneric | _ -> false)
+             && (then_tc = TCFibArray TCArrGeneric || else_tc = TCFibArray TCArrGeneric) then
+          (* A branch unboxed from Dynamic is a GENERIC FibArray at runtime
+             (coerce_to_type downgrades), e.g. Std.downcast(dyn, Array) into
+             Array<Int>. Labeling the ternary with the specialized type made the
+             var read FibDynamic cells as raw int32/double (JSON [10,20,30] read
+             back as 2,0,10). Stay generic; the var-decl override follows. *)
+          (then_expr_raw, else_expr_raw, TCFibArray TCArrGeneric)
         else
           (then_expr_raw, else_expr_raw, tc)
       in

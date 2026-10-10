@@ -176,6 +176,8 @@ and write_expr_kind (w : writer) (ek : tc_expr_kind) (t : tc_type) : unit =
       (match t with
        | TCFibEnum name -> writef w "(%s){ ._meta = NULL, .index = -1 }" name
        | TCFibDynamic -> write w "fib_dynamic_null()"
+       (* null of a primitive abstract (static targets: Int64 null == 0) *)
+       | t when is_primitive t && t <> TCVoid -> write w "0"
        | _ -> write w "NULL")
   | TCEThis -> write w "this"
   | TCESizeOf typ -> write w "sizeof("; write_type w typ; write w ")"
@@ -784,6 +786,10 @@ and write_stmt (w : writer) (s : tc_stmt) : unit =
        * -Wunused-value for results used only for side effects *)
       (match e.cexpr with
       | TCECall _ | TCEAssign _ | TCEUnop _ -> write_expr w e
+      (* A Void-typed Haxe expr can still be a plain value read in C: a
+       * generic call with T = Void "unboxes" its FibDynamic slot to Void
+       * (withConnection(() -> {...})). Cast those too. *)
+      | TCELocal _ | TCEField _ | TCEArrow _ | TCEDot _ | TCEUnbox _ -> write w "(void)"; write_expr w e
       | _ when e.ctype = TCVoid -> write_expr w e
       | TCERaw s when String.length s > 0 && s.[0] = '{' -> write_expr w e  (* Compound block statement — no (void) cast *)
       | _ -> write w "(void)"; write_expr w e);
@@ -1563,7 +1569,15 @@ let unbox_from_dynamic (arg_name : string) (t : tc_type) : string =
   | TCFibClosure -> Printf.sprintf "(FibClosure*)fib_dynamic_to_object(%s)" arg_name
   | TCFibDynamic -> arg_name  (* Pass through unchanged *)
   | TCFibEnum name -> Printf.sprintf "*(%s*)fib_dynamic_to_ptr(%s)" name arg_name
+  (* Typed array params: convert (identity when already that class); a cast
+     made the callee read FibDynamic cells as raw scalars. *)
   | TCFibArray TCArrInt -> Printf.sprintf "fib_array_to_int_array((FibArray*)fib_dynamic_to_array(%s))" arg_name
+  | TCFibArray TCArrFloat -> Printf.sprintf "fib_array_to_float_array((FibArray*)fib_dynamic_to_array(%s))" arg_name
+  | TCFibArray TCArrBool -> Printf.sprintf "fib_array_to_bool_array((FibArray*)fib_dynamic_to_array(%s))" arg_name
+  | TCFibArray TCArrUInt8 -> Printf.sprintf "fib_array_to_uint8_array((FibArray*)fib_dynamic_to_array(%s))" arg_name
+  | TCFibArray TCArrInt64 -> Printf.sprintf "fib_array_to_int64_array((FibArray*)fib_dynamic_to_array(%s))" arg_name
+  | TCFibArray TCArrUInt64 -> Printf.sprintf "fib_array_to_uint64_array((FibArray*)fib_dynamic_to_array(%s))" arg_name
+  | TCFibArray TCArrFloat32 -> Printf.sprintf "fib_array_to_float32_array((FibArray*)fib_dynamic_to_array(%s))" arg_name
   | TCFibArray _ -> Printf.sprintf "(FibArray*)fib_dynamic_to_array(%s)" arg_name
   | TCPointer _ | TCConstPointer _ | TCRaw _ | TCFibClass _ | TCFibObject _ ->
     Printf.sprintf "(%s)fib_dynamic_to_object(%s)" (tc_type_to_string t) arg_name
