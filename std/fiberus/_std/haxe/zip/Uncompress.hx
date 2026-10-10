@@ -70,6 +70,7 @@ import haxe.io.Bytes;
 		var srcLen = src.length;
 		var bs:Int = bufsize != null ? (bufsize : Int) : 0;
 		var resultData:haxe.io.BytesData = untyped __fiberus__("fib_uncompress_run(", srcData, ", ", srcLen, ", ", bs, ")");
+		if (resultData == null) throw "Uncompress.run: invalid or truncated data";
 		return Bytes.ofData(resultData);
 	}
 }
