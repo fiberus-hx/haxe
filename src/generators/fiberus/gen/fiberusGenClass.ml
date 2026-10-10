@@ -270,6 +270,7 @@ let gen_class_meta (c : tclass) (class_id : int) (vtable_size : int) : tc_class_
     cm_instance_size = "sizeof(" ^ class_name ^ ")";
     cm_super = super_name;
     cm_mark_func = mark_func;
+    cm_gc_layout = None;
     cm_tostring_func = tostring_func;
     cm_destruct = find_destruct c;
     cm_vtable_name = if vtable_size > 0 then Some (class_name ^ "_vtable") else None;

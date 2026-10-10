@@ -261,7 +261,7 @@ let gen_class_impl ctx c =
 		let add d = decls := d :: !decls in
 
 		(* 1. Mark function — if there are GC pointer instance fields *)
-		let gc_fields = List.filter (fun cf ->
+		let own_gc_fields cls = List.filter (fun cf ->
 			match cf.cf_kind with
 			| Var _ when not (has_class_field_flag cf CfStatic) ->
 				let type_tc = tc_type_of cf.cf_type in
@@ -270,7 +270,8 @@ let gen_class_impl ctx c =
 				(* Dynamic methods store FibClosure* in void* fields — they need GC marking *)
 				true
 			| _ -> false
-		) c.cl_ordered_fields in
+		) cls.cl_ordered_fields in
+		let gc_fields = own_gc_fields c in
 		(* Walk parent chain to find nearest ancestor that has its own GC fields.
 		 * Inherited GC fields must be walked by calling parent's markFunc on
 		 * &this->_parent (the embedded parent struct).  Without this, slots
@@ -284,14 +285,7 @@ let gen_class_impl ctx c =
 				(* Skip extern parents — their markFunc isn't emitted by us, would
 				 * cause a linker error.  Walk up to find a non-extern ancestor. *)
 				let is_extern = has_class_flag parent CExtern in
-				let parent_has_gc = (not is_extern) && List.exists (fun cf ->
-					match cf.cf_kind with
-					| Var _ when not (has_class_field_flag cf CfStatic) ->
-						let tc = tc_type_of cf.cf_type in
-						needs_gc_marking_tc tc
-					| Method MethDynamic when not (has_class_field_flag cf CfStatic) -> true
-					| _ -> false
-				) parent.cl_ordered_fields in
+				let parent_has_gc = (not is_extern) && own_gc_fields parent <> [] in
 				if parent_has_gc then Some parent
 				else nearest_marking_ancestor parent.cl_super
 			| None -> None
@@ -344,6 +338,36 @@ let gen_class_impl ctx c =
 				fd_attrs = [];
 			})
 		end;
+
+		(* 1b. Precise minor-GC layout: offsets of every GC slot, inherited
+		 * included, classified exactly like the mark function above (so the
+		 * minor sees what the major marks). Layout {nPtr, nDyn, nEnum,
+		 * offsets...}. An extern ancestor has an unknown layout: no table, the
+		 * minor keeps the conservative word scan. Parents are embedded at
+		 * offset 0, so an ancestor's offsetof holds for this class. *)
+		let rec chain cls = cls :: (match cls.cl_super with Some (p, _) -> chain p | None -> []) in
+		let ancestors = chain c in
+		let gc_layout =
+			if List.exists (fun cls -> has_class_flag cls CExtern) ancestors then None
+			else begin
+				let ptrs = ref [] and dyns = ref [] and enums = ref [] in
+				List.iter (fun cls ->
+					let sname = flat_path cls.cl_path in
+					List.iter (fun cf ->
+						let f = ident cf.cf_name in
+						match tc_type_of cf.cf_type with
+						| TCFibDynamic -> dyns := Printf.sprintf "FIB_GC_SLOT(%s, %s, sizeof(FibDynamic))" sname f :: !dyns
+						| TCFibEnum _ -> enums := Printf.sprintf "offsetof(%s, %s)" sname f :: !enums
+						| _ -> ptrs := Printf.sprintf "FIB_GC_SLOT(%s, %s, sizeof(void*))" sname f :: !ptrs
+					) (own_gc_fields cls)
+				) ancestors;
+				let counts = [string_of_int (List.length !ptrs); string_of_int (List.length !dyns); string_of_int (List.length !enums)] in
+				let name = class_name ^ "_gc_layout" in
+				add (TCDRaw (Printf.sprintf "static const uint32_t %s[] = { %s };" name
+					(String.concat ", " (counts @ List.rev !ptrs @ List.rev !dyns @ List.rev !enums))));
+				Some name
+			end
+		in
 
 		(* 2. Vtable array — skip for interfaces (they have no method implementations) *)
 		let vtable_methods = match ctx.vtable_ctx with
@@ -952,6 +976,7 @@ let gen_class_impl ctx c =
 			cm_instance_size = Printf.sprintf "sizeof(%s)" class_name;
 			cm_super = (match c.cl_super with Some (p, _) -> Some (flat_path p.cl_path) | None -> None);
 			cm_mark_func = if has_mark_func then Some (class_name ^ "_mark") else None;
+			cm_gc_layout = gc_layout;
 			cm_tostring_func = tostring_func;
 			cm_destruct = FiberusGenClass.find_destruct c;
 			cm_vtable_name = if vtable_size > 0 then Some (class_name ^ "_vtable") else None;

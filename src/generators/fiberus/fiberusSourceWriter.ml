@@ -1410,6 +1410,9 @@ let write_decl (w : writer) (d : tc_decl) : unit =
         | Some func -> writef w ".markFunc = %s," func
         | None -> write w ".markFunc = NULL,");
         newline w;
+        (match cm.cm_gc_layout with
+        | Some l -> writef w ".gcLayout = %s," l; newline w
+        | None -> ());
         write w ".construct = NULL,";
         newline w;
         (match cm.cm_destruct with
