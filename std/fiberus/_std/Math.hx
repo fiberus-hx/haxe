@@ -10,7 +10,7 @@ class Math {
 	public static var NaN(default, null):Float = untyped __fiberus__("NAN");
 
 	public static inline function abs(v:Float):Float {
-		return untyped __fiberus__("fabs(", v, ")");
+		return untyped __fiberus__("fabs((double)(", v, "))");
 	}
 
 	public static inline function min(a:Float, b:Float):Float {

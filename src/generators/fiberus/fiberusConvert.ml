@@ -1461,7 +1461,7 @@ let rec convert_expr (ctx : conv_ctx) (e : texpr) : tc_expr =
                   mk_expr (TCECall (TCTFunc "fib_instanceof_dynamic",
                     [safe_inner;
                      mk_expr (TCERaw (Printf.sprintf
-                       "(FibDynamic){.type = FIB_TYPE_CLASS, .data.ptrVal = &%s_class}"
+                       "fib_dynamic_class(&%s_class)"
                        target_class)) TCFibDynamic])) TCBool
               | TCFibString | TCInt32 | TCInt64 | TCFloat64 | TCFloat32 | TCBool
               | TCFibClosure | TCFibArray _ | TCVoid ->
@@ -1792,8 +1792,13 @@ let rec convert_expr (ctx : conv_ctx) (e : texpr) : tc_expr =
       end else begin
         (* Simple case: no pending_stmts in branches, safe to use C ternary *)
         let gc_roots = max then_expr_raw.gc_roots else_expr_raw.gc_roots in
-        let then_expr_clean = { then_expr with pending_stmts = [] } in
-        let else_expr_clean = { else_expr with pending_stmts = [] } in
+        (* Sibling subclass branches (A vs B pointers) need an explicit upcast to the
+           common class type; C has no implicit conversion between them. *)
+        let upcast e = match result_tc, e.ctype with
+          | TCFibClass r, TCFibClass c when r <> c -> mk_expr (TCECast (result_tc, e)) result_tc
+          | _ -> e in
+        let then_expr_clean = upcast { then_expr with pending_stmts = [] } in
+        let else_expr_clean = upcast { else_expr with pending_stmts = [] } in
         let result = mk_expr_pos_gc (TCETernary (cond_expr, then_expr_clean, else_expr_clean)) result_tc pos gc_roots in
         { result with 
           pending_stmts = cond_expr_raw.pending_stmts @ result.pending_stmts;
@@ -1863,9 +1868,9 @@ let rec convert_expr (ctx : conv_ctx) (e : texpr) : tc_expr =
       if tc = TCFibDynamic then
         (match mt with
         | TEnumDecl _ ->
-          mk_expr_pos (TCERaw (Printf.sprintf "(FibDynamic){ .type = FIB_TYPE_CLASS, .data = { .ptrVal = (void*)&%s_meta } }" name)) TCFibDynamic pos
+          mk_expr_pos (TCERaw (Printf.sprintf "fib_dynamic_class(&%s_meta)" name)) TCFibDynamic pos
         | _ ->
-          mk_expr_pos (TCERaw (Printf.sprintf "(FibDynamic){ .type = FIB_TYPE_CLASS, .data = { .ptrVal = &%s_class } }" name)) TCFibDynamic pos)
+          mk_expr_pos (TCERaw (Printf.sprintf "fib_dynamic_class(&%s_class)" name)) TCFibDynamic pos)
       else
         mk_expr_pos (TCELocal name) tc pos
   
@@ -2784,8 +2789,11 @@ and convert_binop_expr ctx op e1 e2 result_tc pos =
                context, the division must use floating-point semantics.
                Int64 division stays as integer division -- no float cast. *)
             let e1_float = mk_expr (TCECast (TCFloat64, e1_expr)) TCFloat64 in
+            (* C would convert e2 anyway; the explicit cast keeps GCC from
+               reading `x / 0` as integer division by zero. *)
+            let e2_float = mk_expr (TCECast (TCFloat64, e2_expr)) TCFloat64 in
             let c_op = convert_binop op in
-            mk_expr_pos (TCEBinop (c_op, e1_float, e2_expr)) TCFloat64 pos
+            mk_expr_pos (TCEBinop (c_op, e1_float, e2_float)) TCFloat64 pos
           | _ ->
             let c_op = convert_binop op in
             (* When both operands are concrete C types, use the operand type as the
@@ -4853,7 +4861,11 @@ and convert_array_call ctx arr arr_expr args arg_exprs method_name result_tc pos
         if arg_exprs = [] then mk_expr (TCEString ",") TCFibString 
         else List.hd arg_exprs 
       in
-      mk_expr_inherit (TCECall (TCTFunc "fib_array_join", [arr_expr; sep_expr])) TCFibString [arr_expr; sep_expr]
+      (* join dispatches on the runtime class, so typed arrays are fine. *)
+      let arr_arg = match arr_expr.ctype with
+        | TCFibArray k when k <> TCArrGeneric -> { arr_expr with cexpr = TCECast (TCFibArray TCArrGeneric, { arr_expr with pending_stmts = [] }); ctype = TCFibArray TCArrGeneric }
+        | _ -> arr_expr in
+      mk_expr_inherit (TCECall (TCTFunc "fib_array_join", [arr_arg; sep_expr])) TCFibString [arr_arg; sep_expr]
   
   | "iterator" ->
       (* Use heap-allocated haxe_iterators_ArrayIterator (proper GC object with vtable)
@@ -5816,7 +5828,7 @@ and convert_call ctx callee args result_tc pos =
                        let sentinel_name = (match a.a_path with (_, n) -> n) ^ "_class" in
                        let dyn_val = coerce_to_type val_expr TCFibDynamic in
                        let dyn_type = mk_expr (TCERaw (Printf.sprintf
-                         "(FibDynamic){ .type = FIB_TYPE_CLASS, .data = { .ptrVal = &%s } }" sentinel_name)) TCFibDynamic in
+                         "fib_dynamic_class(&%s)" sentinel_name)) TCFibDynamic in
                        let call = mk_expr_pos (TCECall (TCTFunc "fib_instanceof_dynamic", [dyn_val; dyn_type])) TCBool pos in
                        { call with pending_stmts = collect_pending [dyn_val] @ call.pending_stmts }
                    | _ -> mk_expr_pos (TCEBool false) TCBool pos)
@@ -6987,6 +6999,9 @@ and convert_tvar_stmt (ctx : conv_ctx) (v : tvar) (init_opt : texpr option) : tc
       (* Stack allocation path: declare struct on stack, pointer alias, init call, per-field GC pushes *)
       let c = Hashtbl.find ctx.stack_alloc_vars v.v_id in
       let class_name = flat_path c.cl_path in
+      (* The C slot holds the concrete class; reads must say so too (the Haxe
+         var type may be an interface/abstract over it). *)
+      Hashtbl.replace ctx.var_type_overrides v.v_id (TCFibClass class_name);
       (* 1. Declare the struct on the stack WITH a known-zero 8-byte header
        *    preamble. fib_follow_forward reads *(obj-4) as a Fibrix header;
        *    on a bare stack-alloc'd object that read is UB (random stack

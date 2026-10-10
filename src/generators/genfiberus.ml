@@ -2495,6 +2495,11 @@ let generate com =
 	Buffer.add_string build_xml "<files id=\"haxe\" dir=\"src\" tags=\"fiberus\">\n";
 	(* Add Options.txt as a dependency for proper cache invalidation *)
 	Buffer.add_string build_xml "  <options name=\"Options.txt\"/>\n";
+	(* Warnings about the user's Haxe code itself (unused locals, `x == x`)
+	   are Haxe's business, not C's. Codegen-quality warnings stay on. *)
+	Buffer.add_string build_xml "  <compilerflag value=\"-Wno-unused-variable\"/>\n";
+	Buffer.add_string build_xml "  <compilerflag value=\"-Wno-unused-but-set-variable\"/>\n";
+	Buffer.add_string build_xml "  <compilerflag value=\"-Wno-tautological-compare\"/>\n";
 	(* Add -I flags for extern library directories so that #include directives
 	   from @:include metadata in fiberus_generated.h resolve correctly *)
 	List.iter (fun dir ->

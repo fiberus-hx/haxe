@@ -207,6 +207,17 @@ and write_expr_kind (w : writer) (ek : tc_expr_kind) (t : tc_type) : unit =
           write w " >> ";
           write_expr w rhs;
           write w ")"
+      | (TCOpEq | TCOpNeq) when (match lhs.ctype, rhs.ctype with
+                                 | TCFibClass a, TCFibClass b -> a <> b
+                                 | TCFibClass _, TCFibObject | TCFibObject, TCFibClass _ -> true
+                                 | TCFibArray a, TCFibArray b -> a <> b
+                                 | _ -> false) ->
+          (* Identity compare across class types (interface vs impl) or array kinds. *)
+          write w "((void*)";
+          write_expr w lhs;
+          writef w " %s (void*)" (binop_to_string op);
+          write_expr w rhs;
+          write w ")"
       | _ ->
           write w "(";
           write_expr w lhs;
@@ -227,6 +238,11 @@ and write_expr_kind (w : writer) (ek : tc_expr_kind) (t : tc_type) : unit =
         write_expr w e;
         write w "))"
       end
+  | TCEAssign ({ cexpr = TCELocal a; _ }, ({ cexpr = TCEUnop ((TCUPreInc | TCUPreDec), { cexpr = TCELocal b; _ }); _ } as rhs))
+    when a = b ->
+      (* `x = ++x` (Int32 abstract inline): the two unsequenced writes are UB
+         in C. `++x` alone has the same value and effect. *)
+      write_expr w rhs
   | TCEAssign (lhs, rhs) ->
       write w "(";
       write_expr w lhs;
@@ -243,6 +259,12 @@ and write_expr_kind (w : writer) (ek : tc_expr_kind) (t : tc_type) : unit =
       write w "((";
       write_type w typ;
       write w ")";
+      (* Pointer -> narrow int: go through intptr_t (defined, no warning). *)
+      (match typ, e.ctype with
+       | (TCInt8 | TCInt16 | TCInt32 | TCUInt8 | TCUInt16 | TCUInt32),
+         (TCFibString | TCFibClass _ | TCFibObject | TCFibClosure | TCFibArray _ | TCPointer _ | TCConstPointer _) ->
+           write w "(intptr_t)"
+       | _ -> ());
       write_expr w e;
       write w ")"
   | TCETernary (cond, then_e, else_e) ->
@@ -1153,7 +1175,14 @@ and write_var_decl (w : writer) (vd : tc_var_decl) : unit =
   (* `_` is Haxe's "unused" name (for (_ in 0...n)): keep C quiet too. *)
   if vd.vd_name = "_" then write w " __attribute__((unused))";
   match vd.vd_init with
-  | Some e -> write w " = "; write_expr w e
+  | Some e ->
+      write w " = ";
+      (* Class pointer into an interface/base-typed local: C needs the cast. *)
+      (match vd.vd_type, e.ctype with
+       | TCFibClass t, TCFibClass c when t <> c ->
+           write w "("; write_type w vd.vd_type; write w ")"
+       | _ -> ());
+      write_expr w e
   | None -> ()
 
 (* A non-void body whose every path returns inside nested blocks (exhaustive
