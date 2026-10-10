@@ -132,7 +132,7 @@ and tc_expr_kind =
   | TCEInt of int32
   | TCEInt64 of int64
   | TCEFloat of string
-  | TCEString of string                     (* Creates FibString* via fib_string_new *)
+  | TCEString of string                     (* FIB_STRING_STATIC: static FibString*, never moves *)
   | TCERawString of string                  (* Raw C string literal "..." *)
   | TCEBool of bool
   | TCENull
@@ -706,4 +706,25 @@ let rec needs_gc_tracking = function
   | TCRaw "FibInt64MapKeyIterator*" | TCRaw "FibInt64MapValueIterator*"
   | TCRaw "FibObjectMapKeyIterator*" | TCRaw "FibObjectMapValueIterator*"
   | TCRaw "FibWeakMapKeyIterator*" | TCRaw "FibWeakMapValueIterator*" -> true
+  | _ -> false
+
+(* Does any statement in [stmts] (nested blocks, branches, loops, switch
+ * cases, try bodies and catches included) satisfy [p]? *)
+let rec stmts_exist (p : tc_stmt -> bool) (stmts : tc_stmt list) : bool =
+  List.exists (stmt_exists p) stmts
+and stmt_exists (p : tc_stmt -> bool) (s : tc_stmt) : bool =
+  p s ||
+  match s with
+  | TCSBlock b -> stmts_exist p b
+  | TCSIf (_, t, eo) ->
+      stmts_exist p t || (match eo with Some b -> stmts_exist p b | None -> false)
+  | TCSWhile (_, b, _) -> stmts_exist p b
+  | TCSFor (_, _, _, b) -> stmts_exist p b
+  | TCSSwitch sw ->
+      List.exists (fun (_, b) -> stmts_exist p b) sw.sw_cases
+      || (match sw.sw_default with Some b -> stmts_exist p b | None -> false)
+  | TCSTry t ->
+      stmts_exist p t.try_body
+      || List.exists (fun c -> stmts_exist p c.catch_body) t.try_catches
+  | TCSForceMature inner -> stmt_exists p inner
   | _ -> false

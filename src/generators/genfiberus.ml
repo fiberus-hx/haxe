@@ -1179,7 +1179,8 @@ let gen_enum_thunks (info : enum_info) : string =
 		| TCFibString -> Printf.sprintf "fib_dynamic_extract_string(%s)" arg
 		| TCFibArray _ -> Printf.sprintf "((FibArray*)fib_dynamic_to_array(%s))" arg
 		| TCFibClosure -> Printf.sprintf "((FibClosure*)fib_dynamic_to_object(%s))" arg
-		| TCFibObject | TCFibClass _ -> Printf.sprintf "((FibObject*)fib_dynamic_to_object(%s))" arg
+		| TCFibObject -> Printf.sprintf "((FibObject*)fib_dynamic_to_object(%s))" arg
+		| TCFibClass _ -> Printf.sprintf "((%s)fib_dynamic_to_object(%s))" (tc_type_to_string tc_t) arg
 		| TCFibEnum _ -> Printf.sprintf "(*(%s*)fib_dynamic_to_ptr(%s))" (tc_type_to_string tc_t) arg
 		| TCFibDynamic -> arg  (* Already FibDynamic, no conversion needed *)
 		| _ -> arg  (* Default: pass through *)
@@ -1578,10 +1579,13 @@ let gen_header ctx com =
 						(match f.tf_expr.eexpr with
 						| TBlock el -> List.iter extract_assigns el
 						| _ -> extract_assigns f.tf_expr);
-					(* Add (void)this if body is empty to suppress -Wunused-parameter *)
-					let final_init_body = match !init_body with
+					(* Add (void)this if body is empty to suppress -Wunused-parameter;
+					 * ctor args the inlined assigns do not read need the same (this
+					 * header-inline init is compiled into every TU). *)
+					let void_args = List.map (fun a -> TCSRaw (Printf.sprintf "(void)%s;" a.fa_name)) ctor_args in
+					let final_init_body = void_args @ (match !init_body with
 						| [] -> [TCSRaw "(void)this;"]
-						| body -> List.rev body
+						| body -> List.rev body)
 					in
 					let init_func = { fd_name = class_name ^ "_init"; fd_ret = TCVoid;
 						fd_args = this_arg :: ctor_args; fd_body = final_init_body;

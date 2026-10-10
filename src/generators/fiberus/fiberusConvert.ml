@@ -6734,7 +6734,11 @@ and convert_call ctx callee args result_tc pos =
       | Some (func_prefix, _), "hasNext" ->
           mk_expr_pos (TCECall (TCTFunc (func_prefix ^ "has_next"), [obj_expr])) TCBool pos
       | Some (func_prefix, next_type), "next" ->
-          mk_expr_pos (TCECall (TCTFunc (func_prefix ^ "next"), [obj_expr])) next_type pos
+          let call = mk_expr_pos (TCECall (TCTFunc (func_prefix ^ "next"), [obj_expr])) next_type pos in
+          (* Object/Weak key iterators return FibObject*: cast to the key's class. *)
+          (match next_type, result_tc with
+           | TCFibObject, (TCFibClass _ as t) -> mk_expr_pos (TCECast (t, call)) t pos
+           | _ -> call)
       | _ ->
       let field_name = mk_raw_string cf.cf_name in
       (* Collect pending_stmts from arguments *)

@@ -275,7 +275,14 @@ and write_expr_kind (w : writer) (ek : tc_expr_kind) (t : tc_type) : unit =
           | TCFibObjectMap | TCFibWeakMap | TCFibBytesData -> true
           | _ -> false
         in
-        if needs_wrap then begin
+        (* A string literal is a FIB_STRING_STATIC: static storage, never
+           moves — no barrier (it also read the static's bytes at obj-4). *)
+        let rec is_literal e = match e.cexpr with
+          | TCEString _ -> true
+          | TCECast (_, e') -> is_literal e'
+          | _ -> false
+        in
+        if needs_wrap && not (is_literal arg) then begin
           write w "((";
           write_type w arg.ctype;
           write w ")fib_follow_forward((void*)(";
@@ -1137,9 +1144,24 @@ and write_var_decl (w : writer) (vd : tc_var_decl) : unit =
   if vd.vd_const then write w "const ";
   if vd.vd_volatile then write w "volatile ";
   write_type_with_name w vd.vd_type vd.vd_name;
+  (* `_` is Haxe's "unused" name (for (_ in 0...n)): keep C quiet too. *)
+  if vd.vd_name = "_" then write w " __attribute__((unused))";
   match vd.vd_init with
   | Some e -> write w " = "; write_expr w e
   | None -> ()
+
+(* A non-void body whose every path returns inside nested blocks (exhaustive
+ * enum switch, throw) still ends in C with trailing slot clears, and C cannot
+ * prove that end unreachable (-Wreturn-type). Haxe rejects a missing return,
+ * so the end is dead: trap there (loud, never a garbage return value). *)
+let write_unreachable_end (w : writer) (ret : tc_type) (body : tc_stmt list) : unit =
+  let rec last = function [] -> None | [x] -> Some x | _ :: t -> last t in
+  let ends_in_return = match last body with Some (TCSReturn _) -> true | _ -> false in
+  if ret <> TCVoid && not ends_in_return
+     && stmts_exist (function TCSReturn _ -> true | _ -> false) body then begin
+    write w "__builtin_trap();";
+    newline w
+  end
 
 (* ============================================================================
  * Declaration Emission
@@ -1208,14 +1230,23 @@ let write_decl (w : writer) (d : tc_decl) : unit =
       List.iter (fun attr -> writef w "__attribute__((%s)) " attr) fd.fd_attrs;
       write_type w fd.fd_ret;
       writef w " %s(" fd.fd_name;
+      (* FIB_TRY is setjmp: a scalar param changed inside a try is
+         indeterminate after the longjmp unless volatile (same rule as
+         mark_volatile_for_try for locals; GC params read through _gc). The
+         qualifier on a definition's param does not change the fn type.
+         Primitives only: on a pointer it would qualify the pointee. *)
+      let has_try = stmts_exist (function TCSTry _ -> true | _ -> false) fd.fd_body in
       List.iteri (fun i arg ->
         if i > 0 then write w ", ";
+        if has_try && is_primitive arg.fa_type && arg.fa_type <> TCAtomicInt then
+          write w "volatile ";
         write_type_with_name w arg.fa_type arg.fa_name
       ) fd.fd_args;
       if fd.fd_args = [] then write w "void";
       write w ") ";
       with_block w (fun () ->
-        List.iter (write_stmt w) fd.fd_body
+        List.iter (write_stmt w) fd.fd_body;
+        write_unreachable_end w fd.fd_ret fd.fd_body
       );
       newline w;
       newline w
@@ -1579,6 +1610,8 @@ let write_closure_impl (w : writer) (cl : tc_closure) ~(debug_level : int) : uni
   write w ") {";
   newline w;
   indent w;
+  (* Params may go unused (e.g. spawnMany's index): same (void) as fns. *)
+  List.iter (fun arg -> writef w "(void)%s;" arg.fa_name; newline w) cl.cl_args;
   
   (* Debug stack frame *)
   if debug_level > 0 then begin
@@ -1591,6 +1624,7 @@ let write_closure_impl (w : writer) (cl : tc_closure) ~(debug_level : int) : uni
   
   (* Body already contains GCFrame prologue, statements, and epilogue *)
   List.iter (write_stmt w) cl.cl_body;
+  write_unreachable_end w cl.cl_ret cl.cl_body;
   
   dedent w;
   write w "}";

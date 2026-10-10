@@ -400,24 +400,8 @@ and transfer_stmt (s : tc_stmt) (live_out : StringSet.t) : StringSet.t =
 
 (* Does the body contain a TCSGoto anywhere? (break/continue inside try emit
  * gotos — fiberusConvert.ml:4028/7471). *)
-let rec stmts_have_goto (stmts : tc_stmt list) : bool =
-  List.exists stmt_has_goto stmts
-and stmt_has_goto (s : tc_stmt) : bool =
-  match s with
-  | TCSGoto _ -> true
-  | TCSBlock b -> stmts_have_goto b
-  | TCSIf (_, t, eo) ->
-      stmts_have_goto t || (match eo with Some b -> stmts_have_goto b | None -> false)
-  | TCSWhile (_, b, _) -> stmts_have_goto b
-  | TCSFor (_, _, _, b) -> stmts_have_goto b
-  | TCSSwitch sw ->
-      List.exists (fun (_, b) -> stmts_have_goto b) sw.sw_cases
-      || (match sw.sw_default with Some b -> stmts_have_goto b | None -> false)
-  | TCSTry t ->
-      stmts_have_goto t.try_body
-      || List.exists (fun c -> stmts_have_goto c.catch_body) t.try_catches
-  | TCSForceMature inner -> stmt_has_goto inner
-  | _ -> false
+let stmts_have_goto (stmts : tc_stmt list) : bool =
+  stmts_exist (function TCSGoto _ -> true | _ -> false) stmts
 
 (* Public entry: returns the set of MANAGED names that are live across any
  * safepoint in the body.  Caller is responsible for populating managed_types
