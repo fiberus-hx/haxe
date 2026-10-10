@@ -161,10 +161,10 @@ and write_expr_kind (w : writer) (ek : tc_expr_kind) (t : tc_type) : unit =
   | TCEInt64 i -> writef w "%LdLL" i
   | TCEFloat s -> write w s
   | TCEString s ->
-      if String.contains s '\000' then
-        writef w "fib_string_new_len(\"%s\", %d)" (escape_string s) (String.length s)
-      else
-        writef w "fib_string_new(\"%s\")" (escape_string s)
+      (* Static string (function-scope static via a statement expression):
+       * no allocation, no copy, hash computed once. sizeof() in the macro
+       * gives the true length, embedded NULs included. *)
+      writef w "FIB_STRING_STATIC(\"%s\")" (escape_string s)
   | TCERawString s ->
       if String.contains s '\000' then
         writef w "\"%s\"" (escape_string s)

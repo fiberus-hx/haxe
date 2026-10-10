@@ -80,7 +80,7 @@ let rec is_allocating (e : tc_expr) : bool =
   | TCEBox (sub, _) -> is_allocating sub
   | TCETernary (_, t, f) -> is_allocating t || is_allocating f
   | TCEBlock (_, Some result) -> is_allocating result
-  | TCEString _ -> true
+  | TCEString _ -> false  (* FIB_STRING_STATIC: static storage, never moves *)
   | TCELocal _ | TCEInt _ | TCEInt64 _ | TCEFloat _ | TCEBool _ | TCENull -> false
   | TCEUnop _ | TCEBinop _ -> false
   | TCEEnumIndex _ | TCEEnumParam _ | TCEEnumConst _ -> false
@@ -109,7 +109,7 @@ let rec expr_has_call (e : tc_expr) : bool =
   match e.cexpr with
   | TCECall _ | TCEVtableCall _ | TCEDynamicCall _ | TCEClosureCall _ -> true
   | TCENew _ | TCEStringConcat _ | TCEAnonObject _ | TCEArrayDecl _
-  | TCEClosureCreate _ | TCEString _ -> true
+  | TCEClosureCreate _ -> true
   | TCEBox (sub, _) | TCEUnbox (sub, _) | TCECast (_, sub) -> expr_has_call sub
   | TCEDot (sub, _) | TCEArrow (sub, _) | TCEParentField (sub, _, _) -> expr_has_call sub
   | TCEArrayGet { arr; idx; _ } -> expr_has_call arr || expr_has_call idx

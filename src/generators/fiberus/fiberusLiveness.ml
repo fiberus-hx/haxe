@@ -195,7 +195,6 @@ let rec is_allocating (e : tc_expr) : bool =
   | TCEBox (sub, _) -> is_allocating sub
   | TCETernary (_, t, f) -> is_allocating t || is_allocating f
   | TCEBlock (_, Some result) -> is_allocating result
-  | TCEString _ -> true
   | TCECast (_, sub) -> is_allocating sub
   (* TCEUnbox materializes a runtime call (unbox_from_dynamic).  When the
    * target is TCFibString the unbox is `fib_dynamic_coerce_string` which CAN
@@ -221,7 +220,6 @@ let rec expr_contains_call (e : tc_expr) : bool =
   | TCEAnonObject _ -> true                   (* allocator call *)
   | TCEArrayDecl _ -> true                    (* allocator call *)
   | TCEClosureCreate _ -> true                (* allocator call *)
-  | TCEString _ -> true                       (* fib_string_new at emission *)
   | TCEBox (sub, _) | TCEUnbox (sub, _) -> expr_contains_call sub
   | TCECast (_, sub) -> expr_contains_call sub
   | TCEDot (sub, _) | TCEArrow (sub, _) | TCEParentField (sub, _, _) ->

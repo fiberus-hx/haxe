@@ -105,7 +105,7 @@ let escape_string s =
     | '\n' -> Buffer.add_string b "\\n"
     | '\r' -> Buffer.add_string b "\\r"
     | '\t' -> Buffer.add_string b "\\t"
-    | '\000' -> Buffer.add_string b "\\0"
+    | '\000' -> Buffer.add_string b "\\000"  (* 3 digits: "\\0" + digit read as one octal escape *)
     | c when (Char.code c < 32 || Char.code c > 126) ->
         (* Non-printable characters as octal escapes (fixed 3 digits) *)
         Buffer.add_string b (Printf.sprintf "\\%03o" (Char.code c))
