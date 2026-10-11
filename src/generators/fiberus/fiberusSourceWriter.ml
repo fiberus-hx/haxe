@@ -344,17 +344,18 @@ and write_expr_kind (w : writer) (ek : tc_expr_kind) (t : tc_type) : unit =
       ) cast_arg_types;
       (* Interface calls use ivtable (FibDynamic-returning wrappers) when available,
          falling back to vtable for runtime classes that already return FibDynamic.
-         Receiver reads go through fib_follow_forward (load barrier) so the vtable
-         dispatch always lands on the canonical mature copy, even if the local
+         The dispatch read goes through fib_null_check (load barrier + a
+         catchable "Null Object Reference" on a null receiver, as for field
+         access) so it lands on the canonical mature copy even if the local
          slot still holds a stale pre-evacuation address. *)
       if is_interface then begin
-        write w "))({ void** _ivt = ((FibObject*)fib_follow_forward((void*)(";
+        write w "))({ void** _ivt = ((FibObject*)fib_null_check((void*)(";
         write_expr w obj;
         writef w ")))->clazz->ivtable; _ivt ? _ivt[%d] : ((FibObject*)fib_follow_forward((void*)(" slot;
         write_expr w obj;
         writef w ")))->clazz->vtable[%d]; }))(" slot
       end else begin
-        write w "))((FibObject*)fib_follow_forward((void*)(";
+        write w "))((FibObject*)fib_null_check((void*)(";
         write_expr w obj;
         writef w ")))->clazz->vtable[%d])(" slot
       end;
@@ -716,18 +717,29 @@ and write_expr_kind (w : writer) (ek : tc_expr_kind) (t : tc_type) : unit =
       end else begin
         (* With captures - this should ideally be in pending_stmts.
          * For now, emit a helper macro call that handles the creation.
-         * The macro is: FIB_CLOSURE_CREATE(impl, thunk, n_caps, n_args, cap0, cap1, ...) *)
+         * The macro is: FIB_CLOSURE_CREATE(impl, thunk, n_caps, n_args, cap0, cap1, ...)
+         * The runtime has _fib_closure_capN helpers up to 16; more captures are
+         * written inline with the same order (allocate first, then the
+         * captures, which are pure reads of GC-frame slots). *)
+        let n_caps = List.length cc.cc_captures in
+        let inline_caps = n_caps > 16 in
+        if inline_caps then
+          writef w "({ FibClosure* _fib_cc = %s((void*)%s, (void*)%s, %d, %d); "
+            (if cc.cc_for_fiber then "fib_closure_create_for_fiber" else "fib_closure_create")
+            cc.cc_impl_name cc.cc_name n_caps cc.cc_arg_count
+        else begin
         if cc.cc_for_fiber then
           write w "FIB_CLOSURE_CREATE_FOR_FIBER("
         else
           write w "FIB_CLOSURE_CREATE(";
         writef w "(void*)%s, (void*)%s, %d, %d" 
-          cc.cc_impl_name cc.cc_name (List.length cc.cc_captures) cc.cc_arg_count;
+          cc.cc_impl_name cc.cc_name n_caps cc.cc_arg_count
+        end;
         (* Emit capture values — use capture_expr (which may be _gc.name) *)
-        List.iter (fun (capture_expr, _var_name, var_type) ->
-          write w ", ";
+        List.iteri (fun i (capture_expr, _var_name, var_type) ->
+          if inline_caps then writef w "_fib_cc->captures[%d] = " i else write w ", ";
           (* Box the captured value appropriately *)
-          match var_type with
+          (match var_type with
           | TCInt32 -> writef w "fib_dynamic_int(%s)" capture_expr
           | TCInt64 -> writef w "fib_dynamic_int64(%s)" capture_expr
           | TCFloat64 -> writef w "fib_dynamic_float(%s)" capture_expr
@@ -742,9 +754,14 @@ and write_expr_kind (w : writer) (ek : tc_expr_kind) (t : tc_type) : unit =
              -Wclobbered when the closure creation sits inside a setjmp scope
              (try/catch).  Compound literals have automatic storage that GCC
              warns may be clobbered by longjmp. *)
-          | _ -> writef w "fib_dynamic_object((FibObject*)%s)" capture_expr
+          | _ -> writef w "fib_dynamic_object((FibObject*)%s)" capture_expr);
+          if inline_caps then write w "; "
         ) cc.cc_captures;
-        write w ")"
+        if inline_caps then
+          writef w "%s(_fib_cc); })"
+            (if cc.cc_for_fiber then "fib_closure_apply_write_barriers" else "fib_closure_born_mature_barriers")
+        else
+          write w ")"
       end
   
   (* Method closure - create FibClosure from method reference *)
@@ -1597,7 +1614,7 @@ let unbox_from_dynamic (arg_name : string) (t : tc_type) : string =
   | TCFibString -> Printf.sprintf "fib_dynamic_coerce_string(%s)" arg_name
   | TCFibClosure -> Printf.sprintf "(FibClosure*)fib_dynamic_to_object(%s)" arg_name
   | TCFibDynamic -> arg_name  (* Pass through unchanged *)
-  | TCFibEnum name -> Printf.sprintf "*(%s*)fib_dynamic_to_ptr(%s)" name arg_name
+  | TCFibEnum name -> enum_unbox_dynamic name arg_name
   (* Typed array params: convert (identity when already that class); a cast
      made the callee read FibDynamic cells as raw scalars. *)
   | TCFibArray TCArrInt -> Printf.sprintf "fib_array_to_int_array((FibArray*)fib_dynamic_to_array(%s))" arg_name

@@ -198,9 +198,7 @@ let needs_gc_marking_tc = function
 let needs_runtime_init cf =
 	match cf.cf_kind, cf.cf_expr with
 	| Var _, Some e when not (is_compile_time_constant e) ->
-		(match e.eexpr with
-		| TFunction _ -> false  (* Functions don't need runtime init *)
-		| _ -> true)
+		not (FiberusConvert.static_var_is_c_function cf)  (* C functions need no init *)
 	| Var _, Some e when is_compile_time_constant e ->
 		(* Even compile-time constants need runtime init if the field type is
 		   FibDynamic (Null<T>) but the value is a scalar — requires boxing *)
@@ -481,7 +479,7 @@ let gen_class_impl ctx c =
 								| TCFloat64 -> Printf.sprintf "fib_dynamic_to_float(%s)" arg_name
 								| TCBool -> Printf.sprintf "fib_dynamic_to_bool(%s)" arg_name
 								| TCFibEnum name ->
-									Printf.sprintf "*(%s*)fib_dynamic_to_ptr(%s)" name arg_name
+									enum_unbox_dynamic name arg_name
 								| _ ->
 									Printf.sprintf "(%s)fib_dynamic_to_object(%s)" (tc_type_to_string dst_tc) arg_name)
 							else
@@ -693,7 +691,7 @@ let gen_class_impl ctx c =
 			                            | TCFloat64 -> Printf.sprintf "fib_dynamic_to_float(_arg%d)" i
 			                            | TCBool -> Printf.sprintf "fib_dynamic_to_bool(_arg%d)" i
 			                            | TCFibEnum name ->
-			                              Printf.sprintf "*(%s*)fib_dynamic_to_ptr(_arg%d)" name i
+			                              enum_unbox_dynamic name (Printf.sprintf "_arg%d" i)
 			                            | _ -> Printf.sprintf "(%s)fib_dynamic_to_object(_arg%d)" (tc_type_to_string impl_tc) i)
 			                          else Printf.sprintf "(%s)_arg%d" (tc_type_to_string impl_tc) i
 			                        in
@@ -849,7 +847,8 @@ let gen_class_impl ctx c =
 		   Only include physical var fields, matching hxcpp behavior. *)
 		let static_field_descs = List.filter_map (fun cf ->
 			match cf.cf_kind with
-			| Var _ when not (has_class_field_flag cf CfNoLookup) && is_physical_var_field cf ->
+			| Var _ when not (has_class_field_flag cf CfNoLookup) && is_physical_var_field cf
+			            && not (FiberusConvert.static_var_is_c_function cf) ->
 				Some (cf.cf_name, tc_type_of cf.cf_type)
 			| Method MethDynamic when has_class_field_flag cf CfStatic ->
 				(* Static dynamic methods are stored as closure pointer globals *)
@@ -995,7 +994,7 @@ let gen_class_impl ctx c =
 			match cf.cf_kind, cf.cf_expr with
 			| Var _, None ->
 				add (gen_static_var_decl ctx c cf)
-			| Var _, Some { eexpr = TFunction _ } ->
+			| Var _, Some _ when FiberusConvert.static_var_is_c_function cf ->
 				()
 			| Var _, Some _ ->
 				add (gen_static_var_decl ctx c cf)
@@ -1111,7 +1110,8 @@ let gen_class_impl ctx c =
 		(* 7. Static methods — inlined from gen_function *)
 		List.iter (fun cf ->
 			match cf.cf_expr with
-			| Some { eexpr = TFunction f } ->
+			| Some { eexpr = TFunction f } when (match cf.cf_kind with
+				| Var _ -> FiberusConvert.static_var_is_c_function cf | _ -> true) ->
 				let conv_ctx = make_conv_ctx ctx in
 				let func_def = FiberusConvert.convert_class_method conv_ctx cf.cf_name f true class_name in
 				add (TCDFunc func_def);
@@ -1181,7 +1181,7 @@ let gen_enum_thunks (info : enum_info) : string =
 		| TCFibClosure -> Printf.sprintf "((FibClosure*)fib_dynamic_to_object(%s))" arg
 		| TCFibObject -> Printf.sprintf "((FibObject*)fib_dynamic_to_object(%s))" arg
 		| TCFibClass _ -> Printf.sprintf "((%s)fib_dynamic_to_object(%s))" (tc_type_to_string tc_t) arg
-		| TCFibEnum _ -> Printf.sprintf "(*(%s*)fib_dynamic_to_ptr(%s))" (tc_type_to_string tc_t) arg
+		| TCFibEnum name -> enum_unbox_dynamic name arg
 		| TCFibDynamic -> arg  (* Already FibDynamic, no conversion needed *)
 		| _ -> arg  (* Default: pass through *)
 	in
@@ -1482,8 +1482,8 @@ let gen_header ctx com =
 					let full_name = class_name ^ "_" ^ (ident cf.cf_name) in
 					print ctx "extern %s;" (s_type_with_name ctx cf.cf_type full_name);
 					newline ctx
-				| Var _, Some { eexpr = TFunction _ } ->
-					(* This is a function, skip *)
+				| Var _, Some _ when FiberusConvert.static_var_is_c_function cf ->
+					(* Emitted as a C function, skip *)
 					()
 				| Var _, Some _ when not (has_class_field_flag cf CfNoLookup) ->
 					(* Regular class static variable with initializer - extern declaration *)
@@ -1636,7 +1636,8 @@ let gen_header ctx com =
 			(* Static methods *)
 			List.iter (fun cf ->
 				match cf.cf_expr with
-				| Some { eexpr = TFunction f } ->
+				| Some { eexpr = TFunction f } when (match cf.cf_kind with
+					| Var _ -> FiberusConvert.static_var_is_c_function cf | _ -> true) ->
 					let filtered_args = filter_void_args f.tf_args in
 					let args = List.map (fun (v, _) ->
 						s_type_with_name ctx v.v_type (local_ident v.v_name)

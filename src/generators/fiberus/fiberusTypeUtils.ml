@@ -135,6 +135,13 @@ let tc_type_of_tvar v =
  * ============================================================================ *)
 
 (* Convert tc_type to C string representation *)
+(* Unbox a FibDynamic variable [arg] to the enum struct [name]. A null
+   (e.g. an omitted optional enum argument on the fn_dynamic path) becomes
+   the "not given" sentinel index -1, never a NULL dereference. *)
+let enum_unbox_dynamic (name : string) (arg : string) : string =
+  Printf.sprintf "((%s).type == FIB_TYPE_NULL ? (%s){ ._meta = NULL, .index = -1 } : *(%s*)fib_dynamic_to_ptr(%s))"
+    arg name name arg
+
 let rec tc_type_to_string = function
   | TCVoid -> "void"
   | TCBool -> "bool"

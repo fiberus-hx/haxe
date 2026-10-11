@@ -54,6 +54,11 @@ type vtable_context = {
   mutable next_slot : int;
   (* Interface slot mappings: interface_path.method -> slot *)
   interface_slots : (method_key, int) Hashtbl.t;
+  (* Hierarchy root path -> interface slots used anywhere in that hierarchy.
+     Class slots and interface slots share one vtable array, so new class
+     slots must skip these, or a subclass that implements the interface
+     overwrites an inherited method. *)
+  reserved_slots : (path, (int, unit) Hashtbl.t) Hashtbl.t;
 }
 
 (*
@@ -63,6 +68,7 @@ let create_context () = {
   vtables = Hashtbl.create 64;
   next_slot = 0;
   interface_slots = Hashtbl.create 32;
+  reserved_slots = Hashtbl.create 32;
 }
 
 (*
@@ -169,6 +175,24 @@ let collect_interfaces (c : tclass) : tclass list =
   List.rev !result
 
 (*
+ * Slot keys of an interface: its instance methods and its AccCall property
+ * accessors (get_X / set_X). Same keys as assign_interface_slots uses.
+ *)
+let interface_slot_keys (iface : tclass) : method_key list =
+  let p = s_type_path iface.cl_path in
+  List.concat_map (fun cf ->
+    if is_instance_method cf then [interface_method_key iface cf]
+    else match cf.cf_kind with
+      | Var { v_read = r; v_write = w } ->
+        (if r = AccCall then [p ^ ".get_" ^ cf.cf_name] else [])
+        @ (if w = AccCall then [p ^ ".set_" ^ cf.cf_name] else [])
+      | _ -> []
+  ) iface.cl_ordered_fields
+
+let rec hierarchy_root (c : tclass) : tclass =
+  match c.cl_super with Some (parent, _) -> hierarchy_root parent | None -> c
+
+(*
  * Assign slots to interface methods.
  *)
 let assign_interface_slots (ctx : vtable_context) (iface : tclass) : unit =
@@ -239,6 +263,14 @@ let build_class_vtable (ctx : vtable_context) (c : tclass) : class_vtable =
   in
   
   let next_slot = ref start_slot in
+  let reserved = Hashtbl.find_opt ctx.reserved_slots (hierarchy_root c).cl_path in
+  let rec fresh_class_slot () =
+    let s = !next_slot in
+    incr next_slot;
+    match reserved with
+    | Some r when Hashtbl.mem r s -> fresh_class_slot ()
+    | _ -> s
+  in
   
   (* Process interface methods first *)
   let interfaces = collect_interfaces c in
@@ -319,11 +351,7 @@ let build_class_vtable (ctx : vtable_context) (c : tclass) : class_vtable =
           match iface_key with
           | Some ik ->
             Hashtbl.find ctx.interface_slots ik
-          | None ->
-            (* New slot *)
-            let s = !next_slot in
-            next_slot := !next_slot + 1;
-            s
+          | None -> fresh_class_slot ()
       in
       
       let (arg_types, ret_type) = get_method_types cf in
@@ -392,13 +420,51 @@ let build_all_vtables (types : Type.module_type list) : vtable_context =
     | _ -> ()
   ) types;
   
-  (* Assign interface slots first *)
+  (* Assign interface slots first: the listed interfaces, then any interface
+     reached only through a class (e.g. extern), so no slot is allocated
+     later while class vtables are built. *)
   List.iter (assign_interface_slots ctx) !interfaces;
-  
+  List.iter (fun c -> List.iter (assign_interface_slots ctx) (collect_interfaces c)) !classes;
+
+  (* Reserve, per hierarchy root, every interface slot used in the hierarchy *)
+  List.iter (fun c ->
+    let root = (hierarchy_root c).cl_path in
+    let r = match Hashtbl.find_opt ctx.reserved_slots root with
+      | Some r -> r
+      | None -> let r = Hashtbl.create 8 in Hashtbl.add ctx.reserved_slots root r; r in
+    List.iter (fun iface ->
+      List.iter (fun k ->
+        match Hashtbl.find_opt ctx.interface_slots k with
+        | Some s -> Hashtbl.replace r s ()
+        | None -> ()
+      ) (interface_slot_keys iface)
+    ) (collect_interfaces c)
+  ) !classes;
+
   (* Sort classes by inheritance and build vtables *)
   let sorted = sort_by_inheritance !classes in
   List.iter (fun c -> ignore (build_class_vtable ctx c)) sorted;
-  
+
+  (* Invariant: a subclass keeps every inherited slot's method name (an
+     override keeps the name). A different name means a slot collision, i.e.
+     a call through the parent type runs the wrong method. *)
+  List.iter (fun c ->
+    match c.cl_super with
+    | Some (parent, _) ->
+      (match Hashtbl.find_opt ctx.vtables parent.cl_path, Hashtbl.find_opt ctx.vtables c.cl_path with
+       | Some pvt, Some cvt ->
+         Hashtbl.iter (fun s (_, pcf) ->
+           match Hashtbl.find_opt cvt.cv_methods s with
+           | Some (_, ccf) when ccf.cf_name = pcf.cf_name -> ()
+           | Some (_, ccf) ->
+             failwith (Printf.sprintf "fiberus: vtable slot %d of %s holds %s, inherited %s"
+               s (s_type_path c.cl_path) ccf.cf_name pcf.cf_name)
+           | None -> ()
+         ) pvt.cv_methods
+       | _ -> ())
+    | None -> ()
+  ) sorted;
+
   ctx
 
 (*

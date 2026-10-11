@@ -339,6 +339,23 @@ let gc_frame_build_info_with_inits ctx param_inits =
  * the frame unlinks (it may reference _gc slots or allocate). Idempotent:
  * returns already preceded by a pop (the normal converter output) are kept
  * as-is; TCSComment/TCSLine between pop and return stay transparent. *)
+(* A `static final f = x -> ...` is emitted as a plain C function `Class_f`
+   (no global, no runtime init). A non-final static var with a function
+   initializer stays a real FibClosure* global: it can be reassigned. Single
+   point of decision for genfiberus and the converter. *)
+let static_var_is_c_function (cf : tclass_field) : bool =
+  (match cf.cf_kind with Var _ -> true | _ -> false)
+  && has_class_field_flag cf CfFinal
+  && (match cf.cf_expr with Some { eexpr = TFunction _ } -> true | _ -> false)
+
+(* A closure built in generic code returns FibDynamic (16 bytes, RAX:RDX); a
+   call site that knows a concrete return type must not call its typed ->fn
+   unless that type has the same ABI. Only FibDynamic and void are safe. *)
+let closure_ret_needs_dynamic (ret : Type.t) : bool =
+  match FiberusTypeUtils.tc_type_of ret with
+  | TCFibDynamic | TCVoid -> false
+  | _ -> true
+
 let rec gc_ensure_frame_pops frame_name (stmts : tc_stmt list) : tc_stmt list =
   let rec fix_one st = match st with
     | TCSBlock b -> TCSBlock (gc_ensure_frame_pops frame_name b)
@@ -2366,6 +2383,16 @@ and convert_binop_expr ctx op e1 e2 result_tc pos =
       convert_array_compound_assign ctx inner_op e1 e2 pos
   
   (* String compound assignment: s += "str" - with GC safety *)
+  | OpAssignOp OpAdd when is_string_op && (match e1.Type.eexpr with
+      | Type.TField (_, Type.FInstance (_, _, cf)) -> tc_type_of cf.cf_type = TCFibString
+      | _ -> false) ->
+      let obj, c, cf = match e1.Type.eexpr with
+        | Type.TField (obj, Type.FInstance (c, _, cf)) -> obj, c, cf | _ -> assert false in
+      convert_instance_field_rmw ctx obj c cf (fun cur ->
+        let s2 = ensure_string ctx e2 (convert_expr ctx e2) in
+        wrap_with_gc_extraction_ctx (Some ctx)
+          (fun a b -> mk_expr (TCEStringConcat (a, b)) TCFibString) cur s2) pos
+
   | OpAssignOp OpAdd when is_string_op ->
       let e1_expr = convert_expr ctx e1 in
       let e2_expr = convert_expr ctx e2 in
@@ -2384,6 +2411,20 @@ and convert_binop_expr ctx op e1 e2 result_tc pos =
         gc_roots = concat.gc_roots }
   
   (* FibDynamic compound assignment: dyn op= value *)
+  | OpAssignOp Ast.OpAdd when (tc_type_of e1.Type.etype) = TCFibDynamic
+      && (match e2.Type.eexpr with
+          | Type.TBinop (Ast.OpAssignOp _, _, _) | Type.TBinop (Ast.OpAssign, _, _) -> false
+          | _ -> true)
+      && (match e1.Type.eexpr with
+          | Type.TField (_, Type.FInstance (_, _, cf)) -> tc_type_of cf.cf_type = TCFibDynamic
+          | _ -> false) ->
+      let obj, c, cf = match e1.Type.eexpr with
+        | Type.TField (obj, Type.FInstance (c, _, cf)) -> obj, c, cf | _ -> assert false in
+      convert_instance_field_rmw ctx obj c cf (fun cur ->
+        let e2_dyn = coerce_to_type (convert_expr ctx e2) TCFibDynamic in
+        let sum = mk_expr (TCECall (TCTFunc "fib_dynamic_add", [cur; { e2_dyn with pending_stmts = [] }])) TCFibDynamic in
+        { sum with pending_stmts = e2_dyn.pending_stmts; gc_roots = e2_dyn.gc_roots }) pos
+
   | OpAssignOp inner_op when (tc_type_of e1.Type.etype) = TCFibDynamic
       && (match e1.Type.eexpr with Type.TField (_, (Type.FAnon _ | Type.FDynamic _)) -> false | _ -> true) ->
       let e1_expr = convert_expr ctx e1 in
@@ -3190,7 +3231,7 @@ and convert_array_assign ctx e1 e2 pos =
   match e1.Type.eexpr with
   | Type.TArray (arr, idx) ->
       let arr_expr = convert_expr ctx arr in
-      let idx_expr = convert_expr ctx idx in
+      let idx_expr = convert_index ctx idx in
       let val_expr = convert_expr ctx e2 in
       let sub_gc_roots = arr_expr.gc_roots + idx_expr.gc_roots + val_expr.gc_roots in
       let arr_kind = match arr_expr.ctype with TCFibArray k -> k | _ -> TCArrGeneric in
@@ -3296,6 +3337,33 @@ and instance_field_arrow_lvalue ctx obj_expr obj_etype c cf pos =
     in
     mk_expr_pos (TCEArrow (safe_obj, ident cf.cf_name)) field_storage_tc pos
   ) obj_expr
+
+(* Read-modify-write of a pointer or Dynamic instance field (`o.s += x`):
+   the receiver is evaluated once (bound by instance_field_arrow_lvalue), the
+   store goes to the real field (not a value temp), and it gets the same SATB +
+   write barrier as convert_field_assign. [compute] maps the current-value
+   expression to the new value. *)
+and convert_instance_field_rmw ctx obj c cf compute pos =
+  let lv = instance_field_arrow_lvalue ctx (convert_expr ctx obj) obj.Type.etype c cf pos in
+  let recv = match lv.cexpr with TCEArrow (r, _) -> r | _ -> assert false in
+  let lhs = { lv with pending_stmts = [] } in
+  let nv = compute lhs in
+  let tmp_name = Printf.sprintf "_wb_%d" ctx.temp_counter in
+  ctx.temp_counter <- ctx.temp_counter + 1;
+  let tmp_var = TCSVar { vd_name = tmp_name; vd_type = nv.ctype; vd_init = Some { nv with pending_stmts = [] };
+    vd_static = false; vd_const = false; vd_volatile = false } in
+  let rhs = mk_expr (TCELocal tmp_name) nv.ctype in
+  let satb, wb = if lhs.ctype = TCFibDynamic
+    then "FIBRIX_SATB_LOG_DYNAMIC", "FIBRIX_WRITE_BARRIER_DYNAMIC"
+    else "FIBRIX_SATB_LOG", "FIBRIX_WRITE_BARRIER" in
+  let result = mk_expr_pos (TCEComma [
+    mk_expr (TCECall (TCTMacro satb, [lhs])) TCVoid;
+    mk_expr (TCECall (TCTMacro satb, [rhs])) TCVoid;
+    mk_expr (TCECall (TCTMacro wb, [recv; rhs])) TCVoid;
+    mk_expr (TCEAssign (lhs, rhs)) lhs.ctype ]) lhs.ctype pos in
+  { result with
+    pending_stmts = lv.pending_stmts @ nv.pending_stmts @ [tmp_var];
+    gc_roots = lv.gc_roots + nv.gc_roots }
 
 (* Convert field assignment - may need write barrier *)
 and convert_field_assign ctx e1 e2 pos =
@@ -3421,10 +3489,21 @@ and convert_field_assign ctx e1 e2 pos =
        * C type is TCFibDynamic but the WB macros expect a void*-compatible
        * pointer.  Extract via fib_dynamic_to_object so the macro receives
        * the actual container object pointer rather than the tagged-union value. *)
-      let wb_obj_expr =
-        if obj_expr.ctype = TCFibDynamic then
-          mk_expr (TCECall (TCTFunc "fib_dynamic_to_object", [obj_expr])) TCFibObject
-        else obj_expr
+      let wb_obj_expr = match fa, lhs_expr.cexpr with
+        | Type.FInstance _, TCEArrow (recv, _) ->
+            (* The receiver the lvalue already bound (and rooted): re-using
+               obj_expr would evaluate a call receiver a second time. *)
+            recv
+        | _ ->
+          if obj_expr.ctype = TCFibDynamic then
+            mk_expr (TCECall (TCTFunc "fib_dynamic_to_object", [obj_expr])) TCFibObject
+          else obj_expr
+      in
+      (* For FInstance the lvalue helper already carries obj_expr's pending
+         statements; adding them again would emit the receiver prelude twice. *)
+      let obj_pending = match fa with
+        | Type.FInstance _ -> []
+        | _ -> obj_expr.pending_stmts
       in
       if needs_enum_barrier then begin
         (* Emit: (tmp = rhs; fib_enum_satb_log(&obj->f), fib_enum_satb_log(&tmp),
@@ -3447,7 +3526,7 @@ and convert_field_assign ctx e1 e2 pos =
         let assign = mk_expr (TCEAssign (lhs_expr, rhs)) effective_lhs_tc in
         let result = mk_expr_pos (TCEComma [satb_old; satb_new; barrier; assign]) effective_lhs_tc pos in
         { result with
-          pending_stmts = obj_expr.pending_stmts @ lhs_expr.pending_stmts @ rhs.pending_stmts @ seq_stmts @ result.pending_stmts;
+          pending_stmts = obj_pending @ lhs_expr.pending_stmts @ rhs.pending_stmts @ seq_stmts @ result.pending_stmts;
           gc_roots = obj_expr.gc_roots + lhs_expr.gc_roots + rhs.gc_roots }
       end else if needs_ptr_barrier then begin
         (* Emit: (FIBRIX_SATB_LOG(obj->field), FIBRIX_WRITE_BARRIER(obj, rhs), obj->field = rhs)
@@ -3482,7 +3561,7 @@ and convert_field_assign ctx e1 e2 pos =
         let result = mk_expr_pos (TCEComma [satb_log; satb_log_new; barrier; assign]) effective_lhs_tc pos in
         (* Propagate pending_stmts from all sub-expressions *)
         { result with 
-          pending_stmts = obj_expr.pending_stmts @ lhs_expr.pending_stmts @ rhs.pending_stmts @ seq_stmts @ result.pending_stmts;
+          pending_stmts = obj_pending @ lhs_expr.pending_stmts @ rhs.pending_stmts @ seq_stmts @ result.pending_stmts;
           gc_roots = obj_expr.gc_roots + lhs_expr.gc_roots + rhs.gc_roots }
       end else if needs_dyn_barrier then begin
         (* FibDynamic field: rhs is already boxed (via box_if_needed above).
@@ -3504,7 +3583,7 @@ and convert_field_assign ctx e1 e2 pos =
         let assign = mk_expr (TCEAssign (lhs_expr, rhs)) effective_lhs_tc in
         let result = mk_expr_pos (TCEComma [satb_log; satb_log_new; barrier; assign]) effective_lhs_tc pos in
         { result with 
-          pending_stmts = obj_expr.pending_stmts @ lhs_expr.pending_stmts @ rhs.pending_stmts @ seq_stmts @ result.pending_stmts;
+          pending_stmts = obj_pending @ lhs_expr.pending_stmts @ rhs.pending_stmts @ seq_stmts @ result.pending_stmts;
           gc_roots = obj_expr.gc_roots + lhs_expr.gc_roots + rhs.gc_roots }
       end else begin
         let result = mk_expr_pos (TCEAssign (lhs_expr, rhs)) effective_lhs_tc pos in
@@ -3660,7 +3739,7 @@ and convert_array_compound_assign ctx inner_op e1 e2 pos =
             mk_expr (TCECall (TCTFunc "fib_dynamic_to_array", [arr_expr_raw])) (TCFibArray TCArrGeneric)
         | _ -> arr_expr_raw
       in
-      let idx_expr = convert_expr ctx idx in
+      let idx_expr = convert_index ctx idx in
       let val_expr = convert_expr ctx e2 in
       let sub_gc_roots = arr_expr_raw.gc_roots + idx_expr.gc_roots + val_expr.gc_roots in
       (* Cache arr and idx in temporaries if they have side effects,
@@ -3781,7 +3860,7 @@ and convert_unop_expr ctx op flag inner result_tc pos =
       (match inner.eexpr with
       | TArray (arr, idx) ->
           let arr_expr = convert_expr ctx arr in
-          let idx_expr = convert_expr ctx idx in
+          let idx_expr = convert_index ctx idx in
           let arr_kind = match arr_expr.ctype with TCFibArray k -> k | _ -> TCArrGeneric in
           let delta_op = match op with Ast.Increment -> TCOpAdd | _ -> TCOpSub in
           let one = mk_int 1l in
@@ -4269,8 +4348,12 @@ and convert_field_access ctx obj fa result_tc pos =
          (unlike instance methods, which get FClosure). We detect method-as-value when
          the result type is a closure/function type. *)
       (match cf.cf_kind with
-      | Method m when m <> MethDynamic && (result_tc = TCFibClosure || result_tc = TCFibDynamic) ->
-          (* Static method reference — wrap in FibClosure via method thunk *)
+      | (Method _ | Var _) when (match cf.cf_kind with
+            | Method m -> m <> MethDynamic
+            | _ -> static_var_is_c_function cf)
+          && (result_tc = TCFibClosure || result_tc = TCFibDynamic) ->
+          (* Static method reference, or a static final function var (emitted
+             as a C function) — wrap in FibClosure via method thunk *)
           let method_name = ident cf.cf_name in
           let thunk_name = Printf.sprintf "__%s_%s_thunk" class_name method_name in
           let dyn_thunk_name = thunk_name ^ "_dyn" in
@@ -4683,9 +4766,17 @@ and convert_field_access ctx obj fa result_tc pos =
  * Array Access Conversion
  * ============================================================================ *)
 
+(* An array index typed Null<Int> converts to FibDynamic; the runtime
+   get/set take int32_t. Unbox it (null -> 0, as on other static targets). *)
+and convert_index ctx idx =
+  let e = convert_expr ctx idx in
+  (* follow erases Null<T> to T; a real Dynamic index stays Dynamic. *)
+  if e.ctype = TCFibDynamic && tc_type_of (Type.follow idx.Type.etype) = TCInt32
+  then coerce_to_type e TCInt32 else e
+
 and convert_array_access ctx arr idx result_tc pos =
   let arr_expr = convert_expr ctx arr in
-  let idx_expr = convert_expr ctx idx in
+  let idx_expr = convert_index ctx idx in
   (* Collect pending_stmts from sub-expressions before wrapping *)
   let sub_pending = arr_expr.pending_stmts @ idx_expr.pending_stmts in
   let sub_gc_roots = arr_expr.gc_roots + idx_expr.gc_roots in
@@ -6163,10 +6254,7 @@ and convert_call ctx callee args result_tc pos =
        let args_pending = collect_pending coerced_args in
        (* When cf_expr is TFunction, genfiberus generates a plain C function (no variable decl).
              In that case, emit a direct call instead of a closure call. *)
-       let is_plain_function = match cf.cf_expr with
-         | Some { eexpr = TFunction _ } -> true
-         | _ -> false
-       in
+       let is_plain_function = static_var_is_c_function cf in
        if is_plain_function then begin
          let method_name = ident cf.cf_name in
          let erased_ret_tc = match resolved_type with
@@ -6186,7 +6274,8 @@ and convert_call ctx callee args result_tc pos =
              params due to generic erasure or structural typing. *)
           let needs_dynamic_dispatch =
             match resolved_type with
-            | Type.TFun (params, _) ->
+            | Type.TFun (params, ret) ->
+              closure_ret_needs_dynamic ret ||
               List.exists (fun (_, _, t) ->
                 match Type.follow t with
                 | Type.TInst ({ cl_kind = KTypeParameter _ }, _) -> true
@@ -6867,8 +6956,8 @@ and convert_call ctx callee args result_tc pos =
                 | _ -> false
               in
               let has_numeric_param = List.exists (fun (_, _, t) -> is_numeric_primitive t) params in
-              let has_numeric_ret = is_numeric_primitive ret in
-              if has_numeric_param || has_numeric_ret then true
+              let has_abi_ret = closure_ret_needs_dynamic ret in
+              if has_numeric_param || has_abi_ret then true
               else
               List.exists (fun (_, opt, t) ->
                 (* Optional primitive params are passed as FibDynamic (to represent null)

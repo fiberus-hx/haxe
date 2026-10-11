@@ -28,11 +28,23 @@ let c_keywords =
   ];
   h
 
-(* Escape identifier if it's a C keyword *)
+(* Suffixes of the C symbols the generator emits per class/enum as
+   `<Class>_<suffix>`. A member with one of these names (e.g. a method `mark`)
+   would collide with them. *)
+let class_symbol_suffixes =
+  let h = Hashtbl.create 16 in
+  List.iter (fun k -> Hashtbl.replace h k ()) [
+    "init"; "new"; "class"; "ctor_desc"; "fields"; "gc_layout"; "interfaces";
+    "mark"; "methods"; "static_fields"; "static_methods"; "vtable"; "ivtable";
+    "__boot"; "meta"; "constrs";
+  ];
+  h
+
+(* Escape identifier if it's a C keyword or a generated per-class symbol *)
 let ident s =
   if Hashtbl.mem c_keywords s then "_hx_" ^ s
   else if s = "_gc" then "_hx_gc"
-  else if s = "init" || s = "new" then "_hx_" ^ s  (* Avoid collision with constructor _init/_new *)
+  else if Hashtbl.mem class_symbol_suffixes s then "_hx_" ^ s
   else s
 
 (* Names the generator itself declares in scopes that can also contain user
