@@ -129,12 +129,13 @@ extern class GC {
 	public static function statsString():String;
 
 	/**
-	 * Sets the allocation threshold before automatic collection.
+	 * Sets the major-collection threshold.
 	 *
-	 * When allocations since the last collection exceed this threshold,
-	 * a collection is triggered automatically.
+	 * A major collection starts when the mature generation has grown by this
+	 * many bytes since the last major collection. Also sets the minimum
+	 * working memory.
 	 *
-	 * @param bytes Threshold in bytes (default: 1MB)
+	 * @param bytes Threshold in bytes (default: 64 MiB)
 	 */
 	public static function setThreshold(bytes:Int):Void;
 
@@ -192,7 +193,8 @@ extern class GC {
 	 * Sets the nursery collection threshold.
 	 *
 	 * When nursery allocations exceed this threshold, a minor collection
-	 * is triggered. Default is 6.8 MiB (85% of 8 MiB nursery).
+	 * is triggered. Default is 85% of the 32 MiB nursery. Applies to the
+	 * calling thread's nursery only.
 	 * Useful for testing with smaller thresholds.
 	 *
 	 * @param bytes Threshold in bytes
