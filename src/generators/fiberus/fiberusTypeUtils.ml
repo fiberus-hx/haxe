@@ -252,7 +252,15 @@ let is_map_iterator_type = function
   | TCRaw "FibIntMapKeyIterator*" | TCRaw "FibIntMapValueIterator*"
   | TCRaw "FibStringMapKeyIterator*" | TCRaw "FibStringMapValueIterator*"
   | TCRaw "FibInt64MapKeyIterator*" | TCRaw "FibInt64MapValueIterator*"
-  | TCRaw "FibObjectMapKeyIterator*" | TCRaw "FibObjectMapValueIterator*" -> true
+  | TCRaw "FibObjectMapKeyIterator*" | TCRaw "FibObjectMapValueIterator*"
+  | TCRaw "FibWeakMapKeyIterator*" | TCRaw "FibWeakMapValueIterator*" -> true
+  | _ -> false
+
+(* Native C value or pointer (@:native abstract, @:structAccess extern class):
+ * no FibDynamic form, so it cannot be boxed and reflection treats it as opaque *)
+let is_native_c_type = function
+  | tc when is_map_iterator_type tc -> false
+  | TCRaw _ | TCStruct _ | TCUnion _ | TCFuncPtr _ | TCConstPointer _ -> true
   | _ -> false
 
 (* Check if type needs GC root registration *)
@@ -396,6 +404,9 @@ let array_kind_elem_tc = function
 let box_kind_of_type = function
   | TCInt32 -> TCBoxInt
   | TCInt64 -> TCBoxInt64
+  (* fiberus.* narrow/unsigned numbers: same boxes as their typed-array elements *)
+  | TCInt8 | TCInt16 | TCUInt8 | TCUInt16 | TCChar -> TCBoxInt
+  | TCUInt32 | TCUInt64 | TCSizeT -> TCBoxInt64
   | TCFloat64 | TCFloat32 -> TCBoxFloat
   | TCBool -> TCBoxBool
   | TCFibString -> TCBoxString
@@ -443,6 +454,8 @@ let box_func_name = function
 let unbox_func_name = function
   | TCInt32 -> "fib_dynamic_to_int"
   | TCInt64 -> "fib_dynamic_to_int64"
+  | TCInt8 | TCInt16 | TCUInt8 | TCUInt16 | TCChar -> "fib_dynamic_to_int"  (* + C cast *)
+  | TCUInt32 | TCUInt64 | TCSizeT -> "fib_dynamic_to_int64"  (* + C cast *)
   | TCFloat64 | TCFloat32 -> "fib_dynamic_to_float"
   | TCBool -> "fib_dynamic_to_bool"
   | TCFibString -> "fib_dynamic_coerce_string"

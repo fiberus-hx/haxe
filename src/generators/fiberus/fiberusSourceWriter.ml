@@ -151,6 +151,13 @@ let is_postfix_unop = function
  * ============================================================================ *)
 
 (* Forward declaration for mutual recursion *)
+(* A raw-written box of a native C value gave C type errors (no Haxe position)
+   or, in a FibDynamic[] initializer, brace-elided garbage *)
+let check_boxable (e : tc_expr) : unit =
+  if is_native_c_type e.ctype then
+    FiberusError.error (FiberusError.UnsupportedFeature (Printf.sprintf
+      "conversion of native C type %s to Dynamic" (tc_type_to_string e.ctype))) e.cpos
+
 let rec write_expr (w : writer) (e : tc_expr) : unit =
   write_expr_kind w e.cexpr e.ctype
 
@@ -390,8 +397,10 @@ and write_expr_kind (w : writer) (ek : tc_expr_kind) (t : tc_type) : unit =
                   writef w "); _enum_tmp.index == -1 ? fib_dynamic_null() : fib_dynamic_enum(&_enum_tmp, sizeof(%s)); })" enum_name
               | kind ->
                   let box_func = box_func_name kind in
-                  if box_func = "" then
+                  if box_func = "" then begin
+                    check_boxable arg;
                     write_expr w arg
+                  end
                   else begin
                     writef w "%s(" box_func;
                     write_expr w arg;
@@ -517,8 +526,10 @@ and write_expr_kind (w : writer) (ek : tc_expr_kind) (t : tc_type) : unit =
   (* Boxing/Unboxing *)
   | TCEBox (e, kind) ->
       let func = box_func_name kind in
-      if func = "" then
+      if func = "" then begin
+        check_boxable e;
         write_expr w e  (* Already dynamic *)
+      end
       else begin
         (match kind with
         | TCBoxEnum enum_name ->
@@ -1219,6 +1230,42 @@ let write_unreachable_end (w : writer) (ret : tc_type) (body : tc_stmt list) : u
  * Declaration Emission
  * ============================================================================ *)
 
+(* FibFieldDesc / FibStaticFieldDesc type tag (+ ctype when the C storage is not
+   the tag's default): how reflection boxes/unboxes the field's C storage *)
+let field_desc_tag (t : tc_type) : string =
+  match t with
+  | TCBool -> "FIB_TYPE_BOOL"
+  | TCInt32 -> "FIB_TYPE_INT"
+  | TCInt8 -> "FIB_TYPE_INT, FIB_CT_I8"
+  | TCInt16 -> "FIB_TYPE_INT, FIB_CT_I16"
+  | TCUInt8 -> "FIB_TYPE_INT, FIB_CT_U8"
+  | TCUInt16 -> "FIB_TYPE_INT, FIB_CT_U16"
+  | TCChar -> "FIB_TYPE_INT, FIB_CT_CHAR"
+  | TCInt64 -> "FIB_TYPE_INT64"
+  | TCUInt32 -> "FIB_TYPE_INT64, FIB_CT_U32"
+  | TCUInt64 -> "FIB_TYPE_INT64, FIB_CT_U64"
+  | TCSizeT -> "FIB_TYPE_INT64, FIB_CT_SIZET"
+  | TCFloat64 -> "FIB_TYPE_FLOAT"
+  | TCFloat32 -> "FIB_TYPE_FLOAT, FIB_CT_F32"
+  | TCFibString -> "FIB_TYPE_STRING"
+  | TCFibArray k ->
+      "FIB_TYPE_ARRAY, " ^ (match k with
+        | TCArrGeneric -> "FIB_ARR_GENERIC"
+        | TCArrInt -> "FIB_ARR_INT"
+        | TCArrFloat -> "FIB_ARR_FLOAT"
+        | TCArrBool -> "FIB_ARR_BOOL"
+        | TCArrUInt8 -> "FIB_ARR_UINT8"
+        | TCArrInt64 -> "FIB_ARR_INT64"
+        | TCArrUInt64 -> "FIB_ARR_UINT64"
+        | TCArrFloat32 -> "FIB_ARR_FLOAT32")
+  | TCFibEnum name -> "FIB_TYPE_ENUM, FIB_ENUM_CAP(" ^ name ^ ")"  (* enum value struct, not a pointer *)
+  | TCFibDynamic -> "FIB_TYPE_NULL"  (* Sentinel: field IS a FibDynamic, copy directly *)
+  (* pointers to GC objects/closures (TCPointer: dynamic-method closure slots) *)
+  | TCFibObject | TCFibClass _ | TCFibClosure | TCFibIntMap | TCFibStringMap | TCFibInt64Map
+  | TCFibObjectMap | TCFibWeakMap | TCFibBytesData | TCFiber | TCPointer _ -> "FIB_TYPE_OBJECT"
+  | tc when is_map_iterator_type tc -> "FIB_TYPE_OBJECT"
+  | _ -> "FIB_FD_OPAQUE"  (* native C value or pointer (@:native / @:structAccess): not boxable *)
+
 let write_decl (w : writer) (d : tc_decl) : unit =
   match d with
   | TCDStruct sd ->
@@ -1374,19 +1421,9 @@ let write_decl (w : writer) (d : tc_decl) : unit =
         writef w "static const FibFieldDesc %s_fields[] = " cm.cm_var_name;
         with_block w (fun () ->
           List.iter (fun (name, tc_t) ->
-            let type_tag = match tc_t with
-              | TCBool -> "FIB_TYPE_BOOL"
-              | TCInt32 -> "FIB_TYPE_INT"
-              | TCInt64 -> "FIB_TYPE_INT64"
-              | TCFloat64 | TCFloat32 -> "FIB_TYPE_FLOAT"
-              | TCFibString -> "FIB_TYPE_STRING"
-              | TCFibArray _ -> "FIB_TYPE_ARRAY"
-              | TCFibDynamic -> "FIB_TYPE_NULL"  (* Sentinel: field IS a FibDynamic, copy directly *)
-              | _ -> "FIB_TYPE_OBJECT"  (* pointers to objects/closures *)
-            in
             (* Use ident-ified field name for offsetof *)
             let c_field_name = FiberusStrings.ident name in
-            writef w "{ \"%s\", offsetof(%s, %s), %s }," name cm.cm_var_name c_field_name type_tag;
+            writef w "{ \"%s\", offsetof(%s, %s), %s }," name cm.cm_var_name c_field_name (field_desc_tag tc_t);
             newline w
           ) cm.cm_fields
         );
@@ -1413,18 +1450,8 @@ let write_decl (w : writer) (d : tc_decl) : unit =
         writef w "static const FibStaticFieldDesc %s_static_fields[] = " cm.cm_var_name;
         with_block w (fun () ->
           List.iter (fun (name, tc_t) ->
-            let type_tag = match tc_t with
-              | TCBool -> "FIB_TYPE_BOOL"
-              | TCInt32 -> "FIB_TYPE_INT"
-              | TCInt64 -> "FIB_TYPE_INT64"
-              | TCFloat64 | TCFloat32 -> "FIB_TYPE_FLOAT"
-              | TCFibString -> "FIB_TYPE_STRING"
-              | TCFibArray _ -> "FIB_TYPE_ARRAY"
-              | TCFibDynamic -> "FIB_TYPE_NULL"
-              | _ -> "FIB_TYPE_OBJECT"
-            in
             let c_field_name = FiberusStrings.ident name in
-            writef w "{ \"%s\", (void*)&%s_%s, %s }," name cm.cm_var_name c_field_name type_tag;
+            writef w "{ \"%s\", (void*)&%s_%s, %s }," name cm.cm_var_name c_field_name (field_desc_tag tc_t);
             newline w
           ) cm.cm_static_fields
         );

@@ -227,6 +227,8 @@ let gen_static_var_decl ctx c cf =
 				| TCBool -> "false"
 				| TCFibDynamic -> "(FibDynamic){0}"
 				| TCFibEnum name -> Printf.sprintf "(%s){ ._meta = NULL, .index = -1 }" name
+				| t when is_primitive t -> "0"  (* fiberus.* numbers *)
+				| TCRaw _ | TCStruct _ | TCUnion _ -> "{0}"  (* native C value or pointer *)
 				| _ -> "NULL"
 			in
 			Some (mk_expr (TCERaw zero) tc)
@@ -1413,8 +1415,12 @@ let gen_header ctx com =
 				end
 			end
 		| TEnumDecl e ->
-			(* Forward declare all enums - includes _meta pointer for reflection *)
-			print ctx "typedef struct { const FibEnumMeta* _meta; int index; FibDynamic params[8]; } %s;" (flat_path e.e_path);
+			(* Forward declare all enums - includes _meta pointer for reflection.
+			   params[] sized to the largest constructor (none for param-less enums):
+			   runtime boxes/copies use sizeof / the meta's param counts. *)
+			let max_params = (FiberusGenEnum.build_enum_info e).ei_max_params in
+			let params = if max_params > 0 then Printf.sprintf " FibDynamic params[%d];" max_params else "" in
+			print ctx "typedef struct { const FibEnumMeta* _meta; int index;%s } %s;" params (flat_path e.e_path);
 			newline ctx;
 			(* Forward declare the metadata *)
 			print ctx "extern const FibEnumMeta %s_meta;" (flat_path e.e_path);
