@@ -1865,11 +1865,13 @@ let rec convert_expr (ctx : conv_ctx) (e : texpr) : tc_expr =
   | TEnumIndex inner ->
       let inner_expr = convert_expr ctx inner in
       (* If inner is FibDynamic (Dynamic variable, anon field, etc.), use helper function
-         since FibDynamic has no .index field *)
+         since FibDynamic has no .index field. mk_expr_inherit: the inner expression's
+         pending statements lead (they were dropped — `(c ? a : list[i].t).match(A(_))`
+         read an undeclared '_tern0'; fibercortex castle_editor ColumnDialog) *)
       if inner_expr.ctype = TCFibDynamic then
-        mk_expr_pos (TCECall (TCTFunc "fib_enum_index", [inner_expr])) TCInt32 pos
+        { (mk_expr_inherit (TCECall (TCTFunc "fib_enum_index", [inner_expr])) TCInt32 [inner_expr]) with cpos = pos }
       else
-        mk_expr_pos (TCEEnumIndex inner_expr) TCInt32 pos
+        { (mk_expr_inherit (TCEEnumIndex inner_expr) TCInt32 [inner_expr]) with cpos = pos }
   
   (* Enum parameter access *)
   | TEnumParameter (inner, _, idx) ->
