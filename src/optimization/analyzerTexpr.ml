@@ -1007,16 +1007,25 @@ end
 
 module Cleanup = struct
 	let apply scom e =
-		let if_or_op e e1 e2 e3 = match (Texpr.skip e1).eexpr,(Texpr.skip e2).eexpr,(Texpr.skip e3).eexpr with
-			| _,TReturn(Some b),TReturn(Some {eexpr = TConst (TBool false)}) ->
+		(* `c ? x : false` equals `c && x` (and the `||` / return forms likewise) only
+		   when x is a non-null Bool: for x : Null<Bool> or Dynamic (`c ? null : false`
+		   passed to a Dynamic parameter) the && / || result is a Bool on static
+		   targets and null became false (fiberus; fibercortex castle_editor's
+		   optional-bool toggle). follow strips Null<>, hence the is_null check. *)
+		let plain_bool t = not (is_null t) && (match follow t with
+			| TAbstract ({ a_path = ([],"Bool") },_) -> true
+			| _ -> false) in
+		let if_or_op e e1 e2 e3 =
+			match (Texpr.skip e1).eexpr,(Texpr.skip e2).eexpr,(Texpr.skip e3).eexpr with
+			| _,TReturn(Some b),TReturn(Some {eexpr = TConst (TBool false)}) when plain_bool b.etype ->
 				let binop = optimize_binop scom {e with eexpr = TBinop(OpBoolAnd,e1,b)} OpBoolAnd e1 b in
 				{e with eexpr = TReturn(Some binop)}
-			| TUnop(Not,Prefix,e1),TReturn(Some b),TReturn(Some {eexpr = TConst (TBool true)}) ->
+			| TUnop(Not,Prefix,e1),TReturn(Some b),TReturn(Some {eexpr = TConst (TBool true)}) when plain_bool b.etype ->
 				let binop = optimize_binop scom {e with eexpr = TBinop(OpBoolOr,e1,b)} OpBoolOr e1 b in
 				{e with eexpr = TReturn(Some binop)}
-			| TUnop(Not,Prefix,e1),_,TConst (TBool true) ->
+			| TUnop(Not,Prefix,e1),_,TConst (TBool true) when plain_bool e2.etype ->
 				optimize_binop scom {e with eexpr = TBinop(OpBoolOr,e1,e2)} OpBoolOr e1 e2
-			| _,_,TConst (TBool false) ->
+			| _,_,TConst (TBool false) when plain_bool e2.etype ->
 				optimize_binop scom {e with eexpr = TBinop(OpBoolAnd,e1,e2)} OpBoolAnd e1 e2
 			| _,_,TBlock [] ->
 				{e with eexpr = TIf(e1,e2,None)}
