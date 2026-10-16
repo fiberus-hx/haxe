@@ -4755,9 +4755,11 @@ and convert_field_access ctx obj fa result_tc pos =
    get/set take int32_t. Unbox it (null -> 0, as on other static targets). *)
 and convert_index ctx idx =
   let e = convert_expr ctx idx in
-  (* follow erases Null<T> to T; a real Dynamic index stays Dynamic. *)
-  if e.ctype = TCFibDynamic && tc_type_of (Type.follow idx.Type.etype) = TCInt32
-  then coerce_to_type e TCInt32 else e
+  (* Both Null<Int> and a real Dynamic index (`values[val]`, `cases[val[0]]`
+     with val:Dynamic) arrive as FibDynamic; no runtime get/set takes a boxed
+     index (C: "incompatible type for argument 2 of fib_array_get"). Haxe types
+     the index as Int, so unbox it like every other static target. *)
+  if e.ctype = TCFibDynamic then coerce_to_type e TCInt32 else e
 
 and convert_array_access ctx arr idx result_tc pos =
   let arr_expr = convert_expr ctx arr in
