@@ -632,6 +632,27 @@ let cache_if_side_effects (e : tc_expr) : tc_expr * tc_stmt list =
   else
     (e, e.pending_stmts)
 
+(* `==` / `!=` on two enum values: the same constructor AND the same arguments
+   (runtime fib_enum_struct_eq = the Dynamic path's fib_enum_eq, unboxed). The
+   index alone said A("x") == A("y"): fib_castle Database.mapType's
+   `if (t != c.type)` kept TRef("item") after a sheet rename. Haxe targets compare
+   enum instances by reference; fiberus enums are value structs, so a copy is the
+   same value. The operands go to temps (an rvalue has no address); the inits are
+   stripped, their pending statements lead. *)
+let enum_struct_compare (op : Ast.binop) (e1 : tc_expr) (e2 : tc_expr) pos : tc_expr =
+  let tmp e =
+    let n = gen_gc_temp_name () in
+    (TCSVar { vd_name = n; vd_type = e.ctype; vd_init = Some { e with pending_stmts = [] };
+      vd_static = false; vd_const = false; vd_volatile = false },
+     mk_expr (TCEAddrOf (mk_expr (TCELocal n) e.ctype)) (TCPointer e.ctype)) in
+  let d1, p1 = tmp e1 in
+  let d2, p2 = tmp e2 in
+  let eq_call = mk_expr_pos (TCECall (TCTFunc "fib_enum_struct_eq", [p1; p2])) TCBool pos in
+  let result = if op = Ast.OpNotEq then mk_expr_pos (TCEUnop (TCUNot, eq_call)) TCBool pos else eq_call in
+  { result with
+    pending_stmts = e1.pending_stmts @ e2.pending_stmts @ [d1; d2];
+    gc_roots = e1.gc_roots + e2.gc_roots }
+
 (* Check if a tc_expr can potentially allocate GC memory.
  * These expressions need special handling when used as arguments to other
  * allocating expressions, because they return GC pointers that may be held
@@ -2691,28 +2712,11 @@ and convert_binop_expr ctx op e1 e2 result_tc pos =
   
   (* === ENUM COMPARISONS === *)
   
-  (* Enum struct comparison: enum1 == enum2 -> enum1.index == enum2.index *)
-  | OpEq when is_enum_struct_expr e1 && is_enum_struct_expr e2 ->
+  (* Enum struct comparison: same constructor AND arguments (enum_struct_compare) *)
+  | (OpEq | OpNotEq) when is_enum_struct_expr e1 && is_enum_struct_expr e2 ->
       let e1_expr = convert_expr ctx e1 in
       let e2_expr = convert_expr ctx e2 in
-      let idx1 = mk_expr (TCEDot (e1_expr, "index")) TCInt32 in
-      let idx2 = mk_expr (TCEDot (e2_expr, "index")) TCInt32 in
-      let result = mk_expr_pos (TCEBinop (TCOpEq, idx1, idx2)) TCBool pos in
-      (* Propagate pending_stmts from both operands *)
-      { result with 
-        pending_stmts = e1_expr.pending_stmts @ e2_expr.pending_stmts @ result.pending_stmts;
-        gc_roots = e1_expr.gc_roots + e2_expr.gc_roots }
-  
-  | OpNotEq when is_enum_struct_expr e1 && is_enum_struct_expr e2 ->
-      let e1_expr = convert_expr ctx e1 in
-      let e2_expr = convert_expr ctx e2 in
-      let idx1 = mk_expr (TCEDot (e1_expr, "index")) TCInt32 in
-      let idx2 = mk_expr (TCEDot (e2_expr, "index")) TCInt32 in
-      let result = mk_expr_pos (TCEBinop (TCOpNeq, idx1, idx2)) TCBool pos in
-      (* Propagate pending_stmts from both operands *)
-      { result with 
-        pending_stmts = e1_expr.pending_stmts @ e2_expr.pending_stmts @ result.pending_stmts;
-        gc_roots = e1_expr.gc_roots + e2_expr.gc_roots }
+      enum_struct_compare op e1_expr e2_expr pos
   
   (* === STRING OPERATIONS === *)
   
@@ -3042,6 +3046,8 @@ and convert_binop_expr ctx op e1 e2 result_tc pos =
             { result with 
               pending_stmts = e1_expr.pending_stmts @ e2_expr.pending_stmts @ result.pending_stmts;
               gc_roots = e1_expr.gc_roots + e2_expr.gc_roots }
+          end else if (match e1_expr.ctype, e2_expr.ctype with TCFibEnum a, TCFibEnum b -> a = b | _ -> false) then begin
+            enum_struct_compare op e1_expr e2_expr pos
           end else begin
             (* Compare enum structs by .index field *)
             let idx1 = mk_expr_inherit (TCEDot (e1_expr, "index")) TCInt32 [e1_expr] in
@@ -3617,9 +3623,13 @@ and convert_anon_field_assign ctx e1 e2 pos =
           (* Already an lvalue, safe to take address *)
           (mk_expr (TCEAddrOf obj_expr) (TCPointer TCFibDynamic), [])
         | _ ->
-          (* Rvalue: extract to temp, take address of temp *)
+          (* Rvalue: extract to temp, take address of temp. The init is the STRIPPED
+             expression: obj_expr.pending_stmts already lead the result below — a
+             declaration init emits its own pending statements too, so they came
+             out twice (C "redefinition of '_gc_tmpN'"; fib_castle updateColumn
+             `sheet.getSub(old).props.isProps = true`, getSub inline with a ternary) *)
           let tmp_name = gen_gc_temp_name () in
-          let tmp_decl = TCSVar { vd_name = tmp_name; vd_type = TCFibDynamic; vd_init = Some obj_expr; vd_static = false; vd_const = false; vd_volatile = false } in
+          let tmp_decl = TCSVar { vd_name = tmp_name; vd_type = TCFibDynamic; vd_init = Some { obj_expr with pending_stmts = [] }; vd_static = false; vd_const = false; vd_volatile = false } in
           let tmp_ref = mk_expr (TCELocal tmp_name) TCFibDynamic in
           (mk_expr (TCEAddrOf tmp_ref) (TCPointer TCFibDynamic), [tmp_decl]))
       in
@@ -3920,7 +3930,8 @@ and convert_unop_expr ctx op flag inner result_tc pos =
                (mk_expr (TCEAddrOf obj_safe) (TCPointer TCFibDynamic), [])
              | _ ->
                let tmp_name = gen_gc_temp_name () in
-               let tmp_decl = TCSVar { vd_name = tmp_name; vd_type = TCFibDynamic; vd_init = Some obj_safe; vd_static = false; vd_const = false; vd_volatile = false } in
+               (* stripped: obj_cache_stmts already carry its pending statements (see the assign case) *)
+               let tmp_decl = TCSVar { vd_name = tmp_name; vd_type = TCFibDynamic; vd_init = Some { obj_safe with pending_stmts = [] }; vd_static = false; vd_const = false; vd_volatile = false } in
                let tmp_ref = mk_expr (TCELocal tmp_name) TCFibDynamic in
                (mk_expr (TCEAddrOf tmp_ref) (TCPointer TCFibDynamic), [tmp_decl]))
            in
@@ -4898,7 +4909,11 @@ and convert_array_call ctx arr arr_expr args arg_exprs method_name result_tc pos
       mk_expr_inherit (TCECall (TCTFunc (prefix ^ "unshift"), [arr_expr; val_expr])) TCVoid [arr_expr; val_expr]
   
   | "insert" ->
+      (* a Null<Int> / Dynamic position arrives boxed (FibDynamic): unbox it like
+         arg_or_default does — fib_castle Sheet.addColumn(c, ?index) passed it
+         raw: C error 'incompatible type for argument 2 of fib_array_insert' *)
       let idx_expr = if List.length arg_exprs > 0 then List.nth arg_exprs 0 else mk_int 0l in
+      let idx_expr = if idx_expr.ctype = TCInt32 then idx_expr else coerce_to_type idx_expr TCInt32 in
       let val_expr = if List.length arg_exprs > 1 then List.nth arg_exprs 1 else mk_int 0l in
       let val_expr = box_val val_expr in
       mk_expr_inherit (TCECall (TCTFunc (prefix ^ "insert"), [arr_expr; idx_expr; val_expr])) TCVoid [arr_expr; idx_expr; val_expr]
@@ -4973,6 +4988,7 @@ and convert_array_call ctx arr arr_expr args arg_exprs method_name result_tc pos
   
   | "resize" ->
       let size_expr = if arg_exprs = [] then mk_int 0l else List.hd arg_exprs in
+      let size_expr = if size_expr.ctype = TCInt32 then size_expr else coerce_to_type size_expr TCInt32 in
       mk_expr_pos (TCECall (TCTFunc (prefix ^ "resize"), [arr_expr; size_expr])) TCVoid pos
   
   | "sort" ->
