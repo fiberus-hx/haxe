@@ -2956,21 +2956,9 @@ and convert_binop_expr ctx op e1 e2 result_tc pos =
       let e1_expr = convert_expr ctx e1 in
       let e2_expr = convert_expr ctx e2 in
       if e1_expr.ctype = TCFibDynamic || e2_expr.ctype = TCFibDynamic then begin
-        (* A boxed Null<Float> against an integer must compare as Float —
-           unboxing to the concrete side's Int truncated 0.32 to 0 (CSS
-           animations under 1 s never started: `duration != 0` was false). *)
-        let nullable_float e = match follow e.etype with
-          | TAbstract ({ a_path = ([], "Null") }, [inner]) ->
-              (match follow inner with TAbstract ({ a_path = ([], "Float") }, _) -> true | _ -> false)
-          | TAbstract ({ a_path = ([], "Float") }, _) -> true
-          | _ -> false in
-        let promote tc = match tc with
-          | TCInt32 | TCInt64 when (e1_expr.ctype = TCFibDynamic && nullable_float e1)
-                                || (e2_expr.ctype = TCFibDynamic && nullable_float e2) -> TCFloat64
-          | tc -> tc in
-        let target_tc = promote (if e1_expr.ctype <> TCFibDynamic then e1_expr.ctype
+        let target_tc = if e1_expr.ctype <> TCFibDynamic then e1_expr.ctype
                         else if e2_expr.ctype <> TCFibDynamic then e2_expr.ctype
-                        else TCFibDynamic) in
+                        else TCFibDynamic in
         if target_tc = TCFibDynamic then begin
           (* Both sides are FibDynamic — use fib_dynamic_equals for proper type-aware comparison *)
           let eq_call = mk_expr_pos (TCECall (TCTFunc "fib_dynamic_equals", [e1_expr; e2_expr])) TCBool pos in
@@ -3006,23 +2994,20 @@ and convert_binop_expr ctx op e1 e2 result_tc pos =
             | _ -> false
           in
           if is_extractable_primitive then begin
-            (* Primitive target: extract Dynamic to primitive and compare with null guard.
-               OpEq:    (dyn.type != FIB_TYPE_NULL && extract(dyn) == other)
-               OpNotEq: (dyn.type == FIB_TYPE_NULL || extract(dyn) != other) *)
-            let dyn_expr = if e1_expr.ctype = TCFibDynamic then e1_expr else e2_expr in
-            let e1_ex = extract_fib_dynamic e1_expr target_tc in
-            let e2_ex = extract_fib_dynamic e2_expr target_tc in
-            let c_op = convert_binop op in
-            let cmp = mk_expr_pos (TCEBinop (c_op, e1_ex, e2_ex)) TCBool pos in
-            let null_type = mk_expr_pos (TCERaw "FIB_TYPE_NULL") TCInt32 pos in
-            let type_field = mk_expr_pos (TCEDot (dyn_expr, "type")) TCInt32 pos in
-            let result = if op = OpEq then
-              let not_null = mk_expr_pos (TCEBinop (TCOpNeq, type_field, null_type)) TCBool pos in
-              mk_expr_pos (TCEBinop (TCOpBoolAnd, not_null, cmp)) TCBool pos
-            else
-              let is_null = mk_expr_pos (TCEBinop (TCOpEq, type_field, null_type)) TCBool pos in
-              mk_expr_pos (TCEBinop (TCOpBoolOr, is_null, cmp)) TCBool pos
-            in
+            (* Primitive target: Haxe equality is type-strict, so the runtime
+               helper checks the boxed type before the value. Unboxing to the
+               concrete type compared truthiness ("name" == false was true,
+               dropping castle sheet props on save) and truncated 0.5 == 0.
+               One call also evaluates the Dynamic operand once. *)
+            let dyn_expr, prim_expr = if e1_expr.ctype = TCFibDynamic then e1_expr, e2_expr else e2_expr, e1_expr in
+            let helper = match target_tc with
+              | TCBool -> "fib_dynamic_eq_bool"
+              | TCFloat64 -> "fib_dynamic_eq_float"
+              | _ -> "fib_dynamic_eq_int" in
+            let eq_call = mk_expr_pos (TCECall (TCTFunc helper, [dyn_expr; prim_expr])) TCBool pos in
+            let result = if op = OpNotEq then
+              mk_expr_pos (TCEUnop (TCUNot, eq_call)) TCBool pos
+            else eq_call in
             { result with 
               pending_stmts = e1_expr.pending_stmts @ e2_expr.pending_stmts @ result.pending_stmts;
               gc_roots = e1_expr.gc_roots + e2_expr.gc_roots }
