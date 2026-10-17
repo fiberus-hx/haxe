@@ -655,7 +655,25 @@ let cache_if_side_effects (e : tc_expr) : tc_expr * tc_stmt list =
    enum instances by reference; fiberus enums are value structs, so a copy is the
    same value. The operands go to temps (an rvalue has no address); the inits are
    stripped, their pending statements lead. *)
-let enum_struct_compare (op : Ast.binop) (e1 : tc_expr) (e2 : tc_expr) pos : tc_expr =
+(* False when no constructor of the enum has arguments: its C struct has no
+ * params array, so fib_enum_struct_eq's (never run) param loop read past the
+ * 16-byte object as far as GCC can tell (-Warray-bounds on every compare of
+ * cdb.FormulaType); such enums compare by index alone. Unknown: true. *)
+let enum_has_params (t : Type.t) =
+  match Type.follow t with
+  | Type.TEnum (en, _) ->
+    PMap.fold (fun (ef : Type.tenum_field) acc ->
+      acc || (match Type.follow ef.Type.ef_type with Type.TFun (_ :: _, _) -> true | _ -> false)) en.Type.e_constrs false
+  | _ -> true
+
+let enum_struct_compare ?(params = true) (op : Ast.binop) (e1 : tc_expr) (e2 : tc_expr) pos : tc_expr =
+  if not params then begin
+    let i1 = mk_expr_inherit (TCEDot (e1, "index")) TCInt32 [e1] in
+    let i2 = mk_expr_inherit (TCEDot (e2, "index")) TCInt32 [e2] in
+    let c_op = if op = Ast.OpNotEq then TCOpNeq else TCOpEq in
+    let r = mk_expr_pos (TCEBinop (c_op, { i1 with pending_stmts = [] }, { i2 with pending_stmts = [] })) TCBool pos in
+    { r with pending_stmts = i1.pending_stmts @ i2.pending_stmts; gc_roots = e1.gc_roots + e2.gc_roots }
+  end else
   let tmp e =
     let n = gen_gc_temp_name () in
     (TCSVar { vd_name = n; vd_type = e.ctype; vd_init = Some { e with pending_stmts = [] };
@@ -2734,7 +2752,7 @@ and convert_binop_expr ctx op e1 e2 result_tc pos =
   | (OpEq | OpNotEq) when is_enum_struct_expr e1 && is_enum_struct_expr e2 ->
       let e1_expr = convert_expr ctx e1 in
       let e2_expr = convert_expr ctx e2 in
-      enum_struct_compare op e1_expr e2_expr pos
+      enum_struct_compare ~params:(enum_has_params e1.Type.etype) op e1_expr e2_expr pos
   
   (* === STRING OPERATIONS === *)
   
@@ -3065,7 +3083,7 @@ and convert_binop_expr ctx op e1 e2 result_tc pos =
               pending_stmts = e1_expr.pending_stmts @ e2_expr.pending_stmts @ result.pending_stmts;
               gc_roots = e1_expr.gc_roots + e2_expr.gc_roots }
           end else if (match e1_expr.ctype, e2_expr.ctype with TCFibEnum a, TCFibEnum b -> a = b | _ -> false) then begin
-            enum_struct_compare op e1_expr e2_expr pos
+            enum_struct_compare ~params:(enum_has_params e1.Type.etype) op e1_expr e2_expr pos
           end else begin
             (* Compare enum structs by .index field *)
             let idx1 = mk_expr_inherit (TCEDot (e1_expr, "index")) TCInt32 [e1_expr] in
