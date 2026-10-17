@@ -500,7 +500,7 @@ let unbox_dynamic_pos expr tc pos =
 (* Coerce an expression to a target type (boxing/unboxing as needed).
  * IMPORTANT: Propagates pending_stmts from the inner expression so that
  * GC-rooted temp variable assignments are not silently dropped. *)
-let coerce_to_type expr target_tc =
+let coerce_to_type ?(keep_generic = false) expr target_tc =
   if expr.ctype = target_tc then expr
   else
     let result =
@@ -508,16 +508,16 @@ let coerce_to_type expr target_tc =
         (* Box to FibDynamic *)
         mk_expr (TCEBox (expr, box_kind_of_type expr.ctype)) TCFibDynamic
       else if expr.ctype = TCFibDynamic && target_tc <> TCFibDynamic then begin
-        (* Unbox from FibDynamic.
-           For arrays: fib_dynamic_to_array always returns FibArray* (generic).
-           Downgrade specialized targets to generic to prevent type-punning
-           (e.g. reading FibDynamic elements as int32_t). The var-declaration
-           path registers a type override so subsequent accesses use generic. *)
-        let actual_target = match target_tc with
-          | TCFibArray _ -> TCFibArray TCArrGeneric
-          | _ -> target_tc
-        in
-        mk_expr (TCEUnbox (expr, actual_target)) actual_target
+        (* Unbox from FibDynamic. A specialized array target is CONVERTED
+           (unbox_dynamic_pos: a field / return / slot typed Array<Float> holds a
+           FibFloatArray — storing the generic array there made fib_castle's
+           `r.curve = o.curve` read FibDynamic cells as doubles). `keep_generic`
+           (a local's declaration) downgrades to generic instead and registers a
+           type override, so the local stays the same object (writes reach it). *)
+        match target_tc with
+        | TCFibArray k when k <> TCArrGeneric && not keep_generic -> unbox_dynamic_pos expr target_tc expr.cpos
+        | TCFibArray _ -> mk_expr (TCEUnbox (expr, TCFibArray TCArrGeneric)) (TCFibArray TCArrGeneric)
+        | _ -> mk_expr (TCEUnbox (expr, target_tc)) target_tc
       end
       else if (expr.ctype = TCInt32 || expr.ctype = TCInt64) && (target_tc = TCFloat64 || target_tc = TCFloat32) then
         (* Numeric promotion: Int -> Float *)
@@ -7255,7 +7255,7 @@ and convert_tvar_stmt (ctx : conv_ctx) (v : tvar) (init_opt : texpr option) : tc
              enclosing expression statement. *)
           let cexpr = mark_anon_heap_alloc cexpr in
           (* Coerce to variable type if needed *)
-          let coerced = coerce_to_type cexpr vtype in
+          let coerced = coerce_to_type ~keep_generic:true cexpr vtype in
           (* When coerce_to_type downgrades a specialized array to generic (because the
              value came from Dynamic), use the coerced type as the variable type.
              This prevents declaring e.g. FibIntArray* for a variable that actually holds
