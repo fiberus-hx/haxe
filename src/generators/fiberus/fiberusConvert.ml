@@ -471,6 +471,32 @@ let mark_volatile_for_try (stmts : tc_stmt list) : tc_stmt list =
       | other -> other
     ) stmts
 
+(* The runtime converter generic FibArray -> a specialized array kind. It
+ * returns an array that already has the target class as-is (identity kept). *)
+let typed_array_converter = function
+  | TCArrInt -> "fib_array_to_int_array"
+  | TCArrFloat -> "fib_array_to_float_array"
+  | TCArrBool -> "fib_array_to_bool_array"
+  | TCArrUInt8 -> "fib_array_to_uint8_array"
+  | TCArrInt64 -> "fib_array_to_int64_array"
+  | TCArrUInt64 -> "fib_array_to_uint64_array"
+  | TCArrFloat32 -> "fib_array_to_float32_array"
+  | TCArrGeneric -> assert false
+
+(* Unbox a FibDynamic to `tc` where the value must really BE that type (a call
+ * argument, an explicit cast, an enum parameter): fib_dynamic_to_array returns
+ * the stored array, which can be a generic FibArray (JSON, Reflect, cdb) — a
+ * pointer cast to a specialized array made the callee's typed accessors read
+ * FibDynamic cells as raw doubles / ints (a JSON [0, 1, 2.5] passed to an
+ * Array<Float> parameter summed to a denormal). Locals keep the generic
+ * downgrade of coerce_to_type instead (identity for writes). *)
+let unbox_dynamic_pos expr tc pos =
+  match tc with
+  | TCFibArray k when k <> TCArrGeneric ->
+    let g = mk_expr_pos (TCEUnbox (expr, TCFibArray TCArrGeneric)) (TCFibArray TCArrGeneric) pos in
+    mk_expr_pos (TCECall (TCTFunc (typed_array_converter k), [g])) tc pos
+  | _ -> mk_expr_pos (TCEUnbox (expr, tc)) tc pos
+
 (* Coerce an expression to a target type (boxing/unboxing as needed).
  * IMPORTANT: Propagates pending_stmts from the inner expression so that
  * GC-rooted temp variable assignments are not silently dropped. *)
@@ -514,17 +540,7 @@ let coerce_to_type expr target_tc =
           (* A plain cast made the typed accessors read FibDynamic cells as
              raw int/double. The runtime converters return an array that
              already has the target class as-is (identity kept). *)
-          let func_name = match tgt_kind with
-            | TCArrInt -> "fib_array_to_int_array"
-            | TCArrFloat -> "fib_array_to_float_array"
-            | TCArrBool -> "fib_array_to_bool_array"
-            | TCArrUInt8 -> "fib_array_to_uint8_array"
-            | TCArrInt64 -> "fib_array_to_int64_array"
-            | TCArrUInt64 -> "fib_array_to_uint64_array"
-            | TCArrFloat32 -> "fib_array_to_float32_array"
-            | TCArrGeneric -> assert false
-          in
-          mk_expr (TCECall (TCTFunc func_name, [expr])) target_tc
+          mk_expr (TCECall (TCTFunc (typed_array_converter tgt_kind), [expr])) target_tc
         else
           (* Specialized -> Generic or different specializations:
              pointer cast suffices (header is layout-compatible). *)
@@ -1588,7 +1604,7 @@ let rec convert_expr (ctx : conv_ctx) (e : texpr) : tc_expr =
         else begin
           let result =
             if from_tc = TCFibDynamic then
-              mk_expr_pos (TCEUnbox (safe_inner, tc)) tc pos
+              unbox_dynamic_pos safe_inner tc pos
             else if tc = TCFibDynamic then
               let box_kind = box_kind_of_type from_tc in
               mk_expr_pos (TCEBox (safe_inner, box_kind)) tc pos
@@ -1886,7 +1902,7 @@ let rec convert_expr (ctx : conv_ctx) (e : texpr) : tc_expr =
       if tc = TCFibDynamic then
         param_access
       else begin
-        let result = mk_expr_pos (TCEUnbox (param_access, tc)) tc pos in
+        let result = unbox_dynamic_pos param_access tc pos in
         if param_access.pending_stmts <> [] then
           { result with pending_stmts = param_access.pending_stmts; gc_roots = param_access.gc_roots + result.gc_roots }
         else result
@@ -4891,7 +4907,7 @@ and convert_array_call ctx arr arr_expr args arg_exprs method_name result_tc pos
         let null_expr = mk_expr_pos TCENull TCFibDynamic pos in
         let boxed_call = mk_expr (TCEBox (call, box_kind_of_type elem_tc)) TCFibDynamic in
         mk_expr_pos (TCETernary (len_check, null_expr, boxed_call)) TCFibDynamic pos
-      else mk_expr_pos (TCEUnbox (call, result_tc)) result_tc pos
+      else unbox_dynamic_pos call result_tc pos
   
   | "shift" ->
       let elem_tc = element_type_of_array_kind arr_kind in
@@ -4903,7 +4919,7 @@ and convert_array_call ctx arr arr_expr args arg_exprs method_name result_tc pos
         let null_expr = mk_expr_pos TCENull TCFibDynamic pos in
         let boxed_call = mk_expr (TCEBox (call, box_kind_of_type elem_tc)) TCFibDynamic in
         mk_expr_pos (TCETernary (len_check, null_expr, boxed_call)) TCFibDynamic pos
-      else mk_expr_pos (TCEUnbox (call, result_tc)) result_tc pos
+      else unbox_dynamic_pos call result_tc pos
   
   | "unshift" ->
       let val_expr = if arg_exprs = [] then mk_int 0l else List.hd arg_exprs in
@@ -6091,7 +6107,7 @@ and convert_call ctx callee args result_tc pos =
       else if arg_expr.ctype = TCFibDynamic && param_tc <> TCFibDynamic then begin
         (* Unbox from FibDynamic - if default_expr is available and param is a primitive,
            check for null at runtime and substitute the default value *)
-        let unboxed = mk_expr (TCEUnbox (arg_expr, param_tc)) param_tc in
+        let unboxed = unbox_dynamic_pos arg_expr param_tc null_pos in
         let is_primitive_tc = match param_tc with
           | TCInt32 | TCInt8 | TCInt16 | TCUInt8 | TCUInt16 | TCUInt32
           | TCInt64 | TCUInt64 | TCFloat32 | TCFloat64 | TCBool -> true
