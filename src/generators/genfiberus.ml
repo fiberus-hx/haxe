@@ -1170,58 +1170,36 @@ let gen_class_impl ctx c =
 	end
 
 let gen_enum_thunks (info : enum_info) : string =
-	let buf = Buffer.create 512 in
-	(* Unbox expression: convert FibDynamic arg to the typed C parameter *)
-	let unbox_arg (tc_t : tc_type) (arg : string) : string =
-		match tc_t with
-		| TCInt32 -> Printf.sprintf "fib_dynamic_to_int(%s)" arg
-		| TCInt64 -> Printf.sprintf "fib_dynamic_to_int64(%s)" arg
-		| TCFloat64 | TCFloat32 -> Printf.sprintf "fib_dynamic_to_float(%s)" arg
-		| TCBool -> Printf.sprintf "fib_dynamic_to_bool(%s)" arg
-		| TCFibString -> Printf.sprintf "fib_dynamic_extract_string(%s)" arg
-		| TCFibArray _ -> Printf.sprintf "((FibArray*)fib_dynamic_to_array(%s))" arg
-		| TCFibClosure -> Printf.sprintf "((FibClosure*)fib_dynamic_to_object(%s))" arg
-		| TCFibObject -> Printf.sprintf "((FibObject*)fib_dynamic_to_object(%s))" arg
-		| TCFibClass _ -> Printf.sprintf "((%s)fib_dynamic_to_object(%s))" (tc_type_to_string tc_t) arg
-		| TCFibEnum name -> enum_unbox_dynamic name arg
-		| TCFibDynamic -> arg  (* Already FibDynamic, no conversion needed *)
-		| _ -> arg  (* Default: pass through *)
-	in
-	(* Generate typed and dynamic thunks for each enum constructor.
-	   These are used by Reflect.field to create callable closures for enum constructors.
-	   - Typed thunk: returns the enum struct (for typed closure dispatch via _fc->fn)
-	   - Dynamic thunk: returns FibDynamic (for dynamic dispatch via fib_closure_call_dynamic) *)
+	(* Typed and dynamic thunks for each enum constructor, used by Reflect.field
+	   to create callable closures for enum constructors:
+	   - Typed thunk: returns the enum struct (typed closure dispatch via _fc->fn)
+	   - Dynamic thunk: returns FibDynamic (fib_closure_call_dynamic)
+	   Both take FibDynamic args, converted like every dynamic wrapper
+	   (write_dyn_wrapper_prologue: rooted before the first coercion, the
+	   canonical unbox_from_dynamic — a typed array arg was pointer-cast). *)
+	let w = FiberusSourceWriter.create () in
+	let raw s = FiberusSourceWriter.write_raw w s in
 	List.iter (fun ci ->
-		let n_params = List.length ci.eci_params in
 		let constr_full = Printf.sprintf "%s_%s" info.ei_name ci.eci_name in
-		(* Build parameter list for the thunk signatures: (FibClosure* _closure, FibDynamic arg0, ...) *)
+		let arg_types = List.map (fun (_, tc_t, _) -> tc_t) ci.eci_params in
 		let params_sig = String.concat ", " (
-			"FibClosure* _closure" ::
-			List.mapi (fun i _ -> Printf.sprintf "FibDynamic arg%d" i) ci.eci_params
+			"FibClosure* _closure" :: List.mapi (fun i _ -> Printf.sprintf "FibDynamic _arg%d" i) arg_types
 		) in
-		let params_sig = if n_params = 0 then "FibClosure* _closure" else params_sig in
-		(* Build argument list with unboxing for calling the actual constructor *)
-		let call_args = String.concat ", " (
-			List.mapi (fun i (_, tc_t, _) -> unbox_arg tc_t (Printf.sprintf "arg%d" i)) ci.eci_params
-		) in
-		(* Typed thunk - returns enum struct *)
-		Buffer.add_string buf (Printf.sprintf "static %s _enum_typed_%s(%s) {\n" info.ei_name constr_full params_sig);
-		Buffer.add_string buf "\t(void)_closure;\n";
-		if ci.eci_has_params then
-			Buffer.add_string buf (Printf.sprintf "\treturn %s(%s);\n" constr_full call_args)
-		else
-			Buffer.add_string buf (Printf.sprintf "\treturn %s;\n" constr_full);
-		Buffer.add_string buf "}\n\n";
-		(* Dynamic thunk - returns FibDynamic via fib_dynamic_enum *)
-		Buffer.add_string buf (Printf.sprintf "static FibDynamic _enum_dyn_%s(%s) {\n" constr_full params_sig);
-		Buffer.add_string buf "\t(void)_closure;\n";
-		if ci.eci_has_params then
-			Buffer.add_string buf (Printf.sprintf "\treturn fib_dynamic_enum_val(%s, %s(%s));\n" info.ei_name constr_full call_args)
-		else
-			Buffer.add_string buf (Printf.sprintf "\treturn fib_dynamic_enum_val(%s, %s);\n" info.ei_name constr_full);
-		Buffer.add_string buf "}\n\n"
+		let thunk ret_type name box =
+			raw (Printf.sprintf "static %s %s_%s(%s) {\n" ret_type name constr_full params_sig);
+			if ci.eci_has_params then begin
+				let (_, args) = FiberusSourceWriter.write_dyn_wrapper_prologue w "_closure" arg_types
+					(fun i src -> FiberusSourceWriter.unbox_from_dynamic src (List.nth arg_types i)) in
+				raw (Printf.sprintf "%s _wret = %s;\nGC_FRAME_POP(FIB_CTX, _wgc);\nreturn _wret;\n"
+					ret_type (box (Printf.sprintf "%s(%s)" constr_full (String.concat ", " args))))
+			end else
+				raw (Printf.sprintf "(void)_closure;\nreturn %s;\n" (box constr_full));
+			raw "}\n\n"
+		in
+		thunk info.ei_name "_enum_typed" (fun e -> e);
+		thunk "FibDynamic" "_enum_dyn" (fun e -> Printf.sprintf "fib_dynamic_enum_val(%s, %s)" info.ei_name e)
 	) info.ei_constructors;
-	Buffer.contents buf
+	FiberusSourceWriter.contents w
 
 let gen_enum_meta (info : enum_info) ~(has_haxe_meta : bool) : string =
 	let buf = Buffer.create 256 in

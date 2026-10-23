@@ -1635,18 +1635,16 @@ let capture_extract_expr (cap : tc_capture) : string =
   | t -> Printf.sprintf "(%s)_closure->captures[%d].data.ptrVal" (tc_type_to_string t) idx
 
 (* Helper: get C expression for boxing value to FibDynamic based on type *)
-let box_to_dynamic (var_name : string) (t : tc_type) : string =
-  match t with
-  | TCInt32 -> Printf.sprintf "fib_dynamic_int(%s)" var_name
-  | TCInt64 -> Printf.sprintf "fib_dynamic_int64(%s)" var_name
-  | TCFloat64 -> Printf.sprintf "fib_dynamic_float(%s)" var_name
-  | TCBool -> Printf.sprintf "fib_dynamic_bool(%s)" var_name
-  | TCFibString -> Printf.sprintf "fib_dynamic_string(%s)" var_name
-  | TCVoid -> "fib_dynamic_null()"
-  | TCFibDynamic -> var_name  (* Already a FibDynamic, pass through *)
-  | TCFibEnum name -> Printf.sprintf "fib_dynamic_enum_val(%s, %s)" name var_name
-  | TCFibArray _ -> Printf.sprintf "fib_dynamic_array((FibArray*)%s)" var_name
-  | _ -> Printf.sprintf "fib_dynamic_object((FibObject*)%s)" var_name
+let box_to_dynamic (c_expr : string) (t : tc_type) : string =
+  (* The TCEBox emission, so a wrapper's return boxes like any expression (a
+     Float32 / UInt8 / ... return was cast to FibObject*: a C error). Types
+     without a box kind keep the object cast. *)
+  match box_kind_of_type t with
+  | TCBoxDynamic when t <> TCFibDynamic -> Printf.sprintf "fib_dynamic_object((FibObject*)%s)" c_expr
+  | kind ->
+    let w = create () in
+    write_expr w (mk_expr (TCEBox (mk_expr (TCERaw c_expr) t, kind)) TCFibDynamic);
+    contents w
 
 (* Helper: get C expression for unboxing FibDynamic to typed value *)
 let unbox_from_dynamic (arg_name : string) (t : tc_type) : string =
@@ -1823,6 +1821,56 @@ let write_wrapper_gcframe_publish (w : writer) (managed : (int * string * tc_typ
     newline w
   ) managed
 
+(* Dynamic wrapper prologue (a closure's / method's thunk_dyn): one GCFrame
+ * roots the closure and every raw FibDynamic argument BEFORE the first
+ * coercion, and each managed coerced value as it is produced. A coercion
+ * allocates (Int -> String), and the minor it triggers moved a young closure /
+ * receiver / later argument held only in this C frame — the callee read the
+ * old copy (Null Object Reference under FIBERUS_SCRIBBLE_FROMSPACE).
+ * `coerce i src` is the C rvalue turning slot `src` into arg i's type.
+ * Returns the C expressions to call with: closure, then the args. *)
+let write_dyn_wrapper_prologue (w : writer) (cname : string) (arg_types : tc_type list)
+    (coerce : int -> string -> string) : string * string list =
+  let args = List.mapi (fun i t -> (i, t)) arg_types in
+  let typed_slot (_, t) = not (is_fib_dynamic t) && needs_gc_root t in
+  let ptr_typed = List.filter (fun a -> typed_slot a && not (is_enum_struct (snd a))) args in
+  let enum_typed = List.filter (fun a -> typed_slot a && is_enum_struct (snd a)) args in
+  let n_args = List.length args in
+  write w "FIB_GC_CTX;";
+  newline w;
+  write w "(void)FIB_CTX;";
+  newline w;
+  writef w "struct { GCFrame _hdr; FibClosure* %s;" cname;
+  List.iter (fun (i, t) -> write w " "; write_type w t; writef w " _typed%d;" i) ptr_typed;
+  List.iter (fun (i, _) -> writef w " FibDynamic _arg%d;" i) args;
+  List.iter (fun (i, t) -> writef w " size_t _esz__typed%d; " i; write_type w t; writef w " _typed%d;" i) enum_typed;
+  writef w " } _wgc = { { FIB_CTX ? FIB_CTX->topFrame : NULL, %d, %d, %d }, %s"
+    (1 + List.length ptr_typed + 2 * n_args) n_args (List.length enum_typed) cname;
+  List.iter (fun _ -> write w ", NULL") ptr_typed;
+  List.iter (fun (i, _) -> writef w ", _arg%d" i) args;
+  List.iter (fun (_, t) ->
+    write w ", sizeof("; write_type w t; write w "), ("; write_type w t; write w "){ ._meta = NULL, .index = -1 }"
+  ) enum_typed;
+  write w " };";
+  newline w;
+  write w "GC_FRAME_PUSH(FIB_CTX, _wgc);";
+  newline w;
+  let call_args = List.map (fun ((i, t) as a) ->
+    let src = Printf.sprintf "_wgc._arg%d" i in
+    if is_fib_dynamic t then src
+    else begin
+      write_type w t;
+      writef w " _typed%d = %s;" i (coerce i src);
+      newline w;
+      if typed_slot a then begin
+        writef w "_wgc._typed%d = _typed%d;" i i;
+        newline w;
+        Printf.sprintf "_wgc._typed%d" i
+      end else Printf.sprintf "_typed%d" i
+    end
+  ) args in
+  (Printf.sprintf "_wgc.%s" cname, call_args)
+
 (* Generate the dynamic thunk for a closure *)
 let write_closure_thunk (w : writer) (cl : tc_closure) : unit =
   (* Function signature *)
@@ -1834,57 +1882,37 @@ let write_closure_thunk (w : writer) (cl : tc_closure) : unit =
   newline w;
   indent w;
 
-  (* Convert FibDynamic args to typed, with default substitution for null *)
+  (* Root the closure and the raw args, then convert each to its type, with
+     default substitution for null *)
   let defaults = cl.cl_defaults in
-  List.iteri (fun i arg ->
-    let default_opt = if i < List.length defaults then List.nth defaults i else None in
-    write_type w arg.fa_type;
-    (match default_opt with
+  let coerce i src =
+    let arg = List.nth cl.cl_args i in
+    let unboxed = unbox_from_dynamic src arg.fa_type in
+    match (if i < List.length defaults then List.nth defaults i else None) with
     | Some default_expr ->
         (* Primitive arg with a default: check for null and substitute *)
-        writef w " _typed%d = (_arg%d.type == FIB_TYPE_NULL) ? " i i;
-        write_expr w default_expr;
-        writef w " : %s;" (unbox_from_dynamic (Printf.sprintf "_arg%d" i) arg.fa_type)
-    | None ->
-        writef w " _typed%d = %s;" i (unbox_from_dynamic (Printf.sprintf "_arg%d" i) arg.fa_type));
-    newline w
-  ) cl.cl_args;
-
-  (* Slot every managed _typedN in a tiny GCFrame for the duration of the
-   * impl call so the wrapper's stack frame does not hold a bare managed
-   * pointer across an allocating callee. *)
-  let arg_types = List.map (fun a -> a.fa_type) cl.cl_args in
-  let managed = wrapper_managed_args arg_types in
-  let frame_pushed = write_wrapper_gcframe_prologue w managed in
-  write_wrapper_gcframe_publish w managed;
-
-  (* Call the impl function *)
-  let call_args = String.concat ", " (
-    "_closure" :: List.mapi (fun i _ -> Printf.sprintf "_typed%d" i) cl.cl_args
-  ) in
-
+        let dw = create () in
+        write_expr dw default_expr;
+        Printf.sprintf "(%s.type == FIB_TYPE_NULL) ? %s : %s" src (contents dw) unboxed
+    | None -> unboxed
+  in
+  let (closure, args) =
+    write_dyn_wrapper_prologue w "_closure" (List.map (fun a -> a.fa_type) cl.cl_args) coerce in
+  let call = Printf.sprintf "%s(%s)" cl.cl_impl_name (String.concat ", " (closure :: args)) in
   if cl.cl_ret = TCVoid then begin
-    writef w "%s(%s);" cl.cl_impl_name call_args;
+    writef w "%s;" call;
     newline w;
-    if frame_pushed then begin
-      write w "GC_FRAME_POP(FIB_CTX, _wgc);";
-      newline w
-    end;
+    write w "GC_FRAME_POP(FIB_CTX, _wgc);";
+    newline w;
     write w "return fib_dynamic_null();";
     newline w
   end else begin
-    if frame_pushed then begin
-      write w "FibDynamic _wret = ";
-      writef w "%s;" (box_to_dynamic (Printf.sprintf "%s(%s)" cl.cl_impl_name call_args) cl.cl_ret);
-      newline w;
-      write w "GC_FRAME_POP(FIB_CTX, _wgc);";
-      newline w;
-      write w "return _wret;";
-      newline w
-    end else begin
-      writef w "return %s;" (box_to_dynamic (Printf.sprintf "%s(%s)" cl.cl_impl_name call_args) cl.cl_ret);
-      newline w
-    end
+    writef w "FibDynamic _wret = %s;" (box_to_dynamic call cl.cl_ret);
+    newline w;
+    write w "GC_FRAME_POP(FIB_CTX, _wgc);";
+    newline w;
+    write w "return _wret;";
+    newline w
   end;
 
   dedent w;
@@ -2044,63 +2072,37 @@ let write_method_thunk_dynamic (w : writer) (thunk : tc_method_thunk) : unit =
   write w ") {";
   newline w;
   indent w;
-  (* Convert FibDynamic args to typed, with null-to-default substitution *)
+  (* Root the closure and the raw args, then convert each to its type, with
+     null-to-default substitution *)
   let defaults = thunk.mth_defaults in
-  List.iteri (fun i (_, typ) ->
-    let arg_name = Printf.sprintf "_arg%d" i in
-    let default_opt = try List.nth defaults i with _ -> None in
-    write_type w typ;
-    (match typ with
+  let coerce i src =
+    let typ = snd (List.nth thunk.mth_args i) in
+    match typ with
     | TCFibEnum enum_name ->
-        writef w " _typed%d = (%s.type == FIB_TYPE_NULL) ? (%s){ ._meta = NULL, .index = -1 } : (*(%s*)fib_dynamic_to_ptr(%s));"
-          i arg_name enum_name enum_name arg_name
+        Printf.sprintf "(%s.type == FIB_TYPE_NULL) ? (%s){ ._meta = NULL, .index = -1 } : (*(%s*)fib_dynamic_to_ptr(%s))"
+          src enum_name enum_name src
     | _ ->
-      (match default_opt with
-      | Some default_lit when typ <> TCFibDynamic ->
-        writef w " _typed%d = (%s.type == FIB_TYPE_NULL) ? %s : %s;"
-          i arg_name default_lit (unbox_from_dynamic arg_name typ)
-      | _ ->
-        writef w " _typed%d = %s;" i (unbox_from_dynamic arg_name typ))
-    );
-    newline w
-  ) thunk.mth_args;
-  (* Slot every managed _typedN in a tiny GCFrame for the duration of the
-   * typed-thunk call.  Without this the dyn-thunk's stack frame would hold
-   * a bare managed pointer across the inner call. *)
-  let arg_types = List.map snd thunk.mth_args in
-  let managed = wrapper_managed_args arg_types in
-  let frame_pushed = write_wrapper_gcframe_prologue w managed in
-  write_wrapper_gcframe_publish w managed;
-  (* Call the typed thunk *)
-  let typed_call_args = String.concat ", " (
-    "_c" :: List.mapi (fun i _ -> Printf.sprintf "_typed%d" i) thunk.mth_args
-  ) in
+      (match (try List.nth defaults i with _ -> None) with
+       | Some default_lit when typ <> TCFibDynamic ->
+         Printf.sprintf "(%s.type == FIB_TYPE_NULL) ? %s : %s" src default_lit (unbox_from_dynamic src typ)
+       | _ -> unbox_from_dynamic src typ)
+  in
+  let (closure, args) = write_dyn_wrapper_prologue w "_c" (List.map snd thunk.mth_args) coerce in
+  let call = Printf.sprintf "%s(%s)" thunk.mth_thunk_name (String.concat ", " (closure :: args)) in
   if thunk.mth_ret_type = TCVoid then begin
-    writef w "%s(%s);" thunk.mth_thunk_name typed_call_args;
+    writef w "%s;" call;
     newline w;
-    if frame_pushed then begin
-      write w "GC_FRAME_POP(FIB_CTX, _wgc);";
-      newline w
-    end;
+    write w "GC_FRAME_POP(FIB_CTX, _wgc);";
+    newline w;
     write w "return fib_dynamic_null();";
     newline w
   end else begin
-    if frame_pushed then begin
-      write w "FibDynamic _wret = ";
-      writef w "%s;" (box_to_dynamic
-        (Printf.sprintf "%s(%s)" thunk.mth_thunk_name typed_call_args)
-        thunk.mth_ret_type);
-      newline w;
-      write w "GC_FRAME_POP(FIB_CTX, _wgc);";
-      newline w;
-      write w "return _wret;";
-      newline w
-    end else begin
-      writef w "return %s;" (box_to_dynamic
-        (Printf.sprintf "%s(%s)" thunk.mth_thunk_name typed_call_args)
-        thunk.mth_ret_type);
-      newline w
-    end
+    writef w "FibDynamic _wret = %s;" (box_to_dynamic call thunk.mth_ret_type);
+    newline w;
+    write w "GC_FRAME_POP(FIB_CTX, _wgc);";
+    newline w;
+    write w "return _wret;";
+    newline w
   end;
   dedent w;
   write w "}";
