@@ -6684,6 +6684,14 @@ and convert_call ctx callee args result_tc pos =
         (* Extern classes have no fn_dynamic thunk; defaults must be filled at call site
            by the Haxe compiler, so never use dynamic dispatch for them. *)
         if has_class_flag c CExtern then false
+        (* A method no class overrides runs with exactly cf's defaults, which
+           coerce_args fills in at the call site: call it typed. Only a virtual
+           call may reach an override with other defaults (Bytes.getString(p, l)
+           went through fib_field_get + a boxed null enum per call). *)
+        else if not is_interface_call
+             && (match ctx.vtable_ctx with
+                 | Some vt -> not (FiberusVtable.is_overridden vt c cf)
+                 | None -> false) then false
         else
         match Type.follow cf.cf_type with
         | Type.TFun (params, _) ->

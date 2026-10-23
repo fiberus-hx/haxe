@@ -481,6 +481,17 @@ let get_vtable_slot (ctx : vtable_context) (c : tclass) (cf : tclass_field) : sl
     Hashtbl.find_opt vt.cv_slots key
 
 (*
+ * Is the method implemented by a different field in some class (an override)?
+ * Conservative: any class, not only subclasses of c. Inherited entries hold
+ * the ancestor's field, overrides their own.
+ *)
+let is_overridden (ctx : vtable_context) (c : tclass) (cf : tclass_field) : bool =
+  let key = method_key (find_defining_class c cf.cf_name) cf in
+  Hashtbl.fold (fun _ vt acc ->
+    acc || Hashtbl.fold (fun _ (k, f) acc -> acc || (k = key && f != cf)) vt.cv_methods false
+  ) ctx.vtables false
+
+(*
  * Get vtable slot for an interface method call.
  *)
 let get_interface_slot (ctx : vtable_context) (iface : tclass) (cf : tclass_field) : int option =
