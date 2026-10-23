@@ -159,18 +159,14 @@ import haxe.iterators.StringKeyValueIterator;
 		return s.indexOf(value) != -1;
 	}
 
+	// Byte compare in place (no substring): a UTF-8 byte prefix / suffix match
+	// starts on a lead byte, so it is a code-point match.
 	public static function startsWith(s:String, start:String):Bool {
-		if (start.length == 0) return true;
-		if (s.length < start.length) return false;
-		return s.substr(0, start.length) == start;
+		return untyped __fiberus__("fib_string_starts_with(", s, ", ", start, ")");
 	}
 
 	public static function endsWith(s:String, end:String):Bool {
-		var elen = end.length;
-		if (elen == 0) return true;
-		var slen = s.length;
-		if (slen < elen) return false;
-		return s.substr(slen - elen) == end;
+		return untyped __fiberus__("fib_string_ends_with(", s, ", ", end, ")");
 	}
 
 	public static function isSpace(s:String, pos:Int):Bool {
