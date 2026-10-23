@@ -459,6 +459,23 @@ and write_expr_kind (w : writer) (ek : tc_expr_kind) (t : tc_type) : unit =
         write w ")); })"
       end;
       if needs_ret_wrap then write w ")))"
+  | TCEDynamicCall { closure = { cexpr = TCECall (TCTFunc ("fib_dynamic_get_field" | "fib_field_get"), [obj; name]) }; args } ->
+      (* obj.name(args) on Dynamic: call the method without allocating the
+         bound-method closure fib_dynamic_get_field would build (reflect.h);
+         fib_field_get differs only for anon objects, where both read the field *)
+      write w "fib_dynamic_call_method(";
+      write_expr w obj;
+      write w ", ";
+      write_expr w name;
+      if args = [] then write w ", NULL, 0)"
+      else begin
+        write w ", (FibDynamic[]){";
+        List.iteri (fun i arg ->
+          if i > 0 then write w ", ";
+          write_expr w arg
+        ) args;
+        writef w "}, %d)" (List.length args)
+      end
   | TCEDynamicCall { closure; args } ->
       (* Use helper functions instead of GCC statement expressions *)
       let n = List.length args in
