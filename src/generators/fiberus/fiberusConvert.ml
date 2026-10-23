@@ -2382,15 +2382,8 @@ and convert_binop_expr ctx op e1 e2 result_tc pos =
       let e1_expr = convert_expr ctx e1 in
       let e2_expr = convert_expr ctx e2 in
       let rhs = box_if_needed e1_expr.ctype e2_expr in
-      (* Static field assignment: if a Dynamic array is assigned to an Array<Int>
-         static field, convert generic elements to preserve correct reads. *)
-      let rhs = match e1.Type.eexpr, e1_expr.ctype, rhs.ctype with
-        | Type.TField (_, Type.FStatic _), TCFibArray TCArrInt, TCFibArray TCArrGeneric ->
-            let conv = mk_expr (TCECall (TCTFunc "fib_array_to_int_array", [rhs])) e1_expr.ctype in
-            if rhs.pending_stmts <> [] then
-              { conv with pending_stmts = rhs.pending_stmts; gc_roots = rhs.gc_roots + conv.gc_roots }
-            else conv
-        | _, TCFibArray lk, TCFibArray rk when lk <> rk ->
+      let rhs = match e1_expr.ctype, rhs.ctype with
+        | TCFibArray lk, TCFibArray rk when lk <> rk ->
             (* Array element-kind mismatch (e.g. a generic-erased local from a
                Map<_,Array<Int>> value assigned a specialized [] literal). Delegate
                to coerce_to_type, which pointer-casts specialized<->generic and
@@ -3503,14 +3496,12 @@ and convert_field_assign ctx e1 e2 pos =
             convert_expr ctx e1, lhs_tc
       in
       let rhs = box_if_needed effective_lhs_tc val_expr in
-      (* If assigning a generic FibArray (often from Dynamic) into a specialized
-         Array<Int> field, convert elements to preserve correct reads. *)
+      (* A generic FibArray (a generic-downgraded local, a Dynamic) stored into a
+         specialized array field is converted (coerce_to_type), any kind: only
+         Array<Int> was, a Float32 field stored the generic array as-is and its
+         typed accessors read FibDynamic cells as floats. *)
       let rhs = match effective_lhs_tc, rhs.ctype with
-        | TCFibArray TCArrInt, TCFibArray TCArrGeneric ->
-            let conv = mk_expr (TCECall (TCTFunc "fib_array_to_int_array", [rhs])) effective_lhs_tc in
-            if rhs.pending_stmts <> [] then
-              { conv with pending_stmts = rhs.pending_stmts; gc_roots = rhs.gc_roots + conv.gc_roots }
-            else conv
+        | TCFibArray lk, TCFibArray rk when lk <> rk -> coerce_to_type rhs effective_lhs_tc
         | _ -> rhs
       in
       (* If RHS is itself an assignment/compound assignment, sequence via a
