@@ -497,6 +497,19 @@ let unbox_dynamic_pos expr tc pos =
     mk_expr_pos (TCECall (TCTFunc (typed_array_converter k), [g])) tc pos
   | _ -> mk_expr_pos (TCEUnbox (expr, tc)) tc pos
 
+(* An array RECEIVER (method call, index read / write, resize) must stay the
+ * same object: undo unbox_dynamic_pos's converting copy back to the generic
+ * downgrade, whose accessors are kind-polymorphic. `push` / `a[i] = v` on a
+ * Vector<Array<T>> slot of a generic class used as Array<Float> reached only
+ * the copy (Haxe unit Issue11734). Arguments keep the conversion. *)
+let keep_array_identity (e : tc_expr) : tc_expr =
+  match e.cexpr with
+  | TCECall (TCTFunc f, [g]) when g.ctype = TCFibArray TCArrGeneric
+      && List.exists (fun k -> typed_array_converter k = f)
+           [TCArrInt; TCArrFloat; TCArrBool; TCArrUInt8; TCArrInt64; TCArrUInt64; TCArrFloat32] ->
+      { g with pending_stmts = e.pending_stmts; gc_roots = e.gc_roots }
+  | _ -> e
+
 (* Coerce an expression to a target type (boxing/unboxing as needed).
  * IMPORTANT: Propagates pending_stmts from the inner expression so that
  * GC-rooted temp variable assignments are not silently dropped. *)
@@ -505,7 +518,9 @@ let coerce_to_type ?(keep_generic = false) expr target_tc =
   else
     let result =
       if target_tc = TCFibDynamic && expr.ctype <> TCFibDynamic then
-        (* Box to FibDynamic *)
+        (* Box to FibDynamic: an array converted only to be boxed again is
+           boxed as itself (the copy would break identity) *)
+        let expr = keep_array_identity expr in
         mk_expr (TCEBox (expr, box_kind_of_type expr.ctype)) TCFibDynamic
       else if expr.ctype = TCFibDynamic && target_tc <> TCFibDynamic then begin
         (* Unbox from FibDynamic. A specialized array target is CONVERTED
@@ -2296,9 +2311,9 @@ and convert_binop_expr ctx op e1 e2 result_tc pos =
           cf.cf_name = "length" && FiberusBuiltins.is_array_type obj.Type.etype
       | _ -> false) ->
       let obj = (match e1.Type.eexpr with Type.TField (obj, _) -> obj | _ -> assert false) in
-      let arr_kind = get_array_kind obj.Type.etype in
+      let arr_expr = keep_array_identity (convert_expr ctx obj) in
+      let arr_kind = match arr_expr.ctype with TCFibArray k -> k | _ -> get_array_kind obj.Type.etype in
       let prefix = array_kind_prefix arr_kind in
-      let arr_expr = convert_expr ctx obj in
       let val_expr = convert_expr ctx e2 in
       mk_expr_inherit (TCECall (TCTFunc (prefix ^ "resize"), [arr_expr; val_expr])) TCVoid [arr_expr; val_expr]
   
@@ -3011,8 +3026,17 @@ and convert_binop_expr ctx op e1 e2 result_tc pos =
   (* Equality with FibDynamic - extract to primitive for comparison, or use
      fib_dynamic_equals when both sides are Dynamic (e.g. Type.typeof comparisons) *)
   | (OpEq | OpNotEq) ->
-      let e1_expr = convert_expr ctx e1 in
-      let e2_expr = convert_expr ctx e2 in
+      (* Arrays compare by identity: never a converted copy (`d[0] == d[1]` on a
+         generic copy read as Array<Int> compared two fresh copies, Haxe unit
+         TestCopy), and both as FibArray* when their C kinds differ. *)
+      let e1_expr = keep_array_identity (convert_expr ctx e1) in
+      let e2_expr = keep_array_identity (convert_expr ctx e2) in
+      let e1_expr, e2_expr = match e1_expr.ctype, e2_expr.ctype with
+        | TCFibArray a, TCFibArray b when a <> b ->
+            let generic e = mk_expr_inherit (TCECast (TCFibArray TCArrGeneric, e)) (TCFibArray TCArrGeneric) [e] in
+            generic e1_expr, generic e2_expr
+        | _ -> e1_expr, e2_expr
+      in
       if e1_expr.ctype = TCFibDynamic || e2_expr.ctype = TCFibDynamic then begin
         let target_tc = if e1_expr.ctype <> TCFibDynamic then e1_expr.ctype
                         else if e2_expr.ctype <> TCFibDynamic then e2_expr.ctype
@@ -3275,7 +3299,7 @@ and box_if_needed lhs_tc rhs_expr =
 and convert_array_assign ctx e1 e2 pos =
   match e1.Type.eexpr with
   | Type.TArray (arr, idx) ->
-      let arr_expr = convert_expr ctx arr in
+      let arr_expr = keep_array_identity (convert_expr ctx arr) in
       let idx_expr = convert_index ctx idx in
       let val_expr = convert_expr ctx e2 in
       let sub_gc_roots = arr_expr.gc_roots + idx_expr.gc_roots + val_expr.gc_roots in
@@ -3781,7 +3805,7 @@ and convert_anon_field_compound_assign ctx inner_op e1 e2 pos =
 and convert_array_compound_assign ctx inner_op e1 e2 pos =
   match e1.Type.eexpr with
   | Type.TArray (arr, idx) ->
-      let arr_expr_raw = convert_expr ctx arr in
+      let arr_expr_raw = keep_array_identity (convert_expr ctx arr) in
       (* If the array is stored as FibDynamic, unbox to FibArray* *)
       let arr_expr = match arr_expr_raw.ctype with
         | TCFibDynamic ->
@@ -3908,7 +3932,7 @@ and convert_unop_expr ctx op flag inner result_tc pos =
   | (Ast.Increment | Ast.Decrement), _ when (match inner.eexpr with TArray _ -> true | _ -> false) ->
       (match inner.eexpr with
       | TArray (arr, idx) ->
-          let arr_expr = convert_expr ctx arr in
+          let arr_expr = keep_array_identity (convert_expr ctx arr) in
           let idx_expr = convert_index ctx idx in
           let arr_kind = match arr_expr.ctype with TCFibArray k -> k | _ -> TCArrGeneric in
           let delta_op = match op with Ast.Increment -> TCOpAdd | _ -> TCOpSub in
@@ -4827,7 +4851,7 @@ and convert_index ctx idx =
   if e.ctype = TCFibDynamic then coerce_to_type e TCInt32 else e
 
 and convert_array_access ctx arr idx result_tc pos =
-  let arr_expr = convert_expr ctx arr in
+  let arr_expr = keep_array_identity (convert_expr ctx arr) in
   let idx_expr = convert_index ctx idx in
   (* Collect pending_stmts from sub-expressions before wrapping *)
   let sub_pending = arr_expr.pending_stmts @ idx_expr.pending_stmts in
@@ -6138,7 +6162,8 @@ and convert_call ctx callee args result_tc pos =
         end
       else if arg_expr.ctype = param_tc then arg_expr
       else if param_tc = TCFibDynamic && arg_expr.ctype <> TCFibDynamic then
-        (* Box to FibDynamic *)
+        (* Box to FibDynamic (an array as itself, see coerce_to_type) *)
+        let arg_expr = keep_array_identity arg_expr in
         mk_expr (TCEBox (arg_expr, box_kind_of_type arg_expr.ctype)) TCFibDynamic
       else if arg_expr.ctype = TCFibDynamic && param_tc <> TCFibDynamic then begin
         (* Unbox from FibDynamic - if default_expr is available and param is a primitive,
@@ -6562,7 +6587,7 @@ and convert_call ctx callee args result_tc pos =
   
   (* Array method call - wrap with GC-safe extraction if array is volatile *)
   | TField (arr, FInstance (_, _, cf)) when FiberusBuiltins.is_array_type arr.Type.etype ->
-      let arr_expr = convert_expr ctx arr in
+      let arr_expr = keep_array_identity (convert_expr ctx arr) in
       wrap_single_gc_extraction_ctx (Some ctx) (fun safe_arr ->
         convert_array_call ctx arr safe_arr args arg_exprs cf.cf_name result_tc pos
       ) arr_expr
