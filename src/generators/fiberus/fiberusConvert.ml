@@ -2761,6 +2761,24 @@ and convert_binop_expr ctx op e1 e2 result_tc pos =
    * result may be in a register when the outer concat allocates and triggers GC.
    * We extract allocating sub-expressions to rooted temp variables. *)
   | OpAdd when is_string_op ->
+      (* A chain a + b + ... of 3+ parts is ONE fib_string_concat_n: pairwise
+       * concat allocated every intermediate and copied every prefix again (an
+       * HTTP response of 7 parts: 8 allocations, 59% of the server's bytes).
+       * Only string-typed + nodes are flattened; parts convert left to right. *)
+      let rec parts e = match e.Type.eexpr with
+        | Type.TParenthesis e -> parts e
+        | Type.TBinop (OpAdd, a, b) when FiberusBuiltins.is_string_type a.Type.etype
+                                      || FiberusBuiltins.is_string_type b.Type.etype ->
+            parts a @ parts b
+        | _ -> [e]
+      in
+      let all = parts e1 @ parts e2 in
+      if List.length all >= 3 then
+        wrap_call_with_gc_extraction_ctx (Some ctx)
+          (fun args -> mk_expr_pos (TCECall (TCTFunc "fib_string_concat_n",
+                         mk_int (Int32.of_int (List.length args)) :: args)) TCFibString pos)
+          (List.map (fun p -> ensure_string ctx p (convert_expr ctx p)) all)
+      else
       let e1_expr = convert_expr ctx e1 in
       let e2_expr = convert_expr ctx e2 in
       let s1 = ensure_string ctx e1 e1_expr in
