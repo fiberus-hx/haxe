@@ -2,25 +2,95 @@
  * FiberusEscape - Escape analysis for stack allocation optimization
  *
  * Determines which local variables holding newly allocated objects can be
- * stack-allocated instead of heap-allocated. A variable can be stack-allocated if:
- * 1. It's assigned directly from a TNew expression
- * 2. It has no super-class
- * 3. The object never "escapes" - i.e., it's never:
- *    - Stored in a field of another object
- *    - Stored in an array
- *    - Passed to a function call (except for field access on 'this')
- *    - Returned from the function
- *    - Captured by a closure
- *    - Thrown as an exception
+ * stack-allocated instead of heap-allocated: a local initialized by `new C`
+ * where C passes can_stack_alloc_class (no super, no GC-pointer fields, no
+ * destructor) and every use of the local is known-safe (analyze_escapes).
  *
  * Stack-allocated objects:
  * - Don't need gc_alloc (allocated on C stack)
- * - Don't need gc_push_temp_root (stack is scanned conservatively)
+ * - Need no GC root: they hold no GC pointers, and roots are precise (the
+ *   collector never scans C stacks), so nothing may point at them either
  * - Are automatically freed when the function returns
  *)
 
 open Ast
 open Type
+
+(* -D FIBERUS_ESCAPE_STATS: why each `new` site is (not) stack-allocated.
+ * analyze_escapes records one reason per TNew position; the source writer
+ * wraps every heap `X_new(...)` in FIB_ESC_HIT(reason) and the stack path
+ * counts reason 0, so the exit report weights the reasons by runtime hits. *)
+let stats_enabled = ref false
+
+let stats_reasons = [|
+  "stack";                   (* 0: stack-allocated *)
+  "class:has-super";         (* 1 *)
+  "class:gc-fields";         (* 2 *)
+  "class:destructor";        (* 3 *)
+  "class:extern/interface";  (* 4 *)
+  "var:dynamic-typed";       (* 5 *)
+  "var->call-arg";           (* 6: bound to a local that is then passed to a call *)
+  "var->ctor-arg";           (* 7 *)
+  "var->field-store";        (* 8 *)
+  "var->array-store";        (* 9 *)
+  "var->return";             (* 10 *)
+  "var->throw";              (* 11 *)
+  "var->closure-capture";    (* 12 *)
+  "direct:call-arg";         (* 13: f(new X()) *)
+  "direct:ctor-arg";         (* 14 *)
+  "direct:field-store";      (* 15 *)
+  "direct:array-store";      (* 16 *)
+  "direct:return";           (* 17 *)
+  "direct:throw";            (* 18 *)
+  "direct:other";            (* 19: any other non-local binding *)
+  "unanalyzed";              (* 20: no analyzed function saw the site *)
+  "analyzed-stack-but-heap"; (* 21: analysis said stack, codegen emitted X_new *)
+  "class:ctor-leaks-this";   (* 22: the constructor stores/passes `this` *)
+  "var->method-leaks-this";  (* 23: a method called on the var leaks `this` *)
+  "var->other-use";          (* 24: alias, ternary arm, array literal, method value... *)
+|]
+
+let r_stack = 0 and r_super = 1 and r_gc_fields = 2 and r_destruct = 3
+and r_extern = 4 and r_dynamic = 5 and r_unanalyzed = 20 and r_stack_but_heap = 21
+
+(* var escape reason r (6..12) -> the same context hit directly (13..18) *)
+let direct_of r = r + 7
+let r_call = 6 and r_ctor = 7 and r_field = 8 and r_array = 9
+and r_return = 10 and r_throw = 11 and r_capture = 12 and r_direct_other = 19
+and r_ctor_this = 22 and r_method_this = 23 and r_other = 24
+
+let site_reasons : (string * int * int, int) Hashtbl.t = Hashtbl.create 1024
+
+let site_key (p : Globals.pos) = (p.pfile, p.pmin, p.pmax)
+
+let site_reason (p : Globals.pos) : int =
+  match Hashtbl.find_opt site_reasons (site_key p) with
+  | Some r when r = r_stack -> r_stack_but_heap
+  | Some r -> r
+  | None -> r_unanalyzed
+
+(* Static summary: unique `new` sites per reason. *)
+let stats_summary () : string =
+  let counts = Array.make (Array.length stats_reasons) 0 in
+  Hashtbl.iter (fun _ r -> counts.(r) <- counts.(r) + 1) site_reasons;
+  let total = Hashtbl.length site_reasons in
+  let b = Buffer.create 512 in
+  Printf.bprintf b "[escape-stats] %d analyzed `new` sites (static, unique positions)\n" total;
+  Array.iteri (fun i n ->
+    if n > 0 then
+      Printf.bprintf b "  %-26s %6d  %5.1f%%\n" stats_reasons.(i) n
+        (100.0 *. float_of_int n /. float_of_int (max 1 total))
+  ) counts;
+  Buffer.contents b
+
+(* Why a class can't be stack-allocated (None = it can); mirrors
+   can_stack_alloc_class below. *)
+let class_block_reason (c : tclass) : int option =
+  if has_class_flag c CExtern || has_class_flag c CInterface then Some r_extern
+  else if c.cl_super <> None then Some r_super
+  else if FiberusGenClass.needs_mark_function c then Some r_gc_fields
+  else if Meta.has (Meta.Custom ":fiberusDestruct") c.cl_meta then Some r_destruct
+  else None
 
 (* Check if a class is suitable for stack allocation (simple value-like class) *)
 let can_stack_alloc_class (c : tclass) : bool =
@@ -44,132 +114,199 @@ let can_stack_alloc_class (c : tclass) : bool =
      (StringBuf, 2026-09-25). *)
   not (Meta.has (Meta.Custom ":fiberusDestruct") c.cl_meta)
 
-(* Analyze a function and return a set of variable IDs that can be stack-allocated *)
+(* Does a method keep `this` inside the object? True iff every `this` in its
+   body is a field read/write target, an ==/!= operand, or the receiver of a
+   call to a method that is itself this-safe. A `this` anywhere else (an
+   argument, a store, an alias, a closure) leaks the receiver. A cycle is
+   assumed safe (co-inductive). Memoized per class field. *)
+let this_safe_memo : (string, bool) Hashtbl.t = Hashtbl.create 256
+
+let rec method_this_safe (c : tclass) (cf : tclass_field) : bool =
+  let key = Globals.s_type_path c.cl_path ^ "." ^ cf.cf_name in
+  match Hashtbl.find_opt this_safe_memo key with
+  | Some b -> b
+  | None ->
+      Hashtbl.replace this_safe_memo key true;
+      let safe = ref true in
+      let rec strip e = match e.eexpr with
+        | TParenthesis e1 | TMeta (_, e1) | TCast (e1, None) -> strip e1
+        | _ -> e
+      in
+      let is_this e = (match (strip e).eexpr with TConst TThis -> true | _ -> false) in
+      let rec walk e =
+        match e.eexpr with
+        | TConst TThis -> safe := false
+        | TFunction _ -> Type.iter (fun e -> if is_this e then safe := false) e; scan_closure e
+        | TField (obj, FInstance (_, _, f)) when is_this obj ->
+            (match f.cf_kind with Var _ -> () | Method _ -> safe := false)
+        | TCall ({ eexpr = TField (obj, FInstance (c', _, m)) }, args) when is_this obj ->
+            (match m.cf_kind with
+             | Method _ -> if not (method_this_safe c' m) then safe := false
+             | Var _ -> safe := false);
+            List.iter walk args
+        | TBinop ((OpEq | OpNotEq), a, b) ->
+            if not (is_this a) then walk a;
+            if not (is_this b) then walk b
+        | _ -> Type.iter walk e
+      (* inside a closure any `this` is a capture *)
+      and scan_closure e =
+        match e.eexpr with
+        | TConst TThis -> safe := false
+        | _ -> Type.iter scan_closure e
+      in
+      (match cf.cf_expr with
+       | Some { eexpr = TFunction tf } -> walk tf.tf_expr
+       | _ -> safe := false);
+      Hashtbl.replace this_safe_memo key !safe;
+      !safe
+
+(* Analyze a function and return a set of variable IDs that can be stack-allocated.
+
+   Sound by construction: a candidate (a local initialized by `new C(...)` of a
+   stack-allocatable class) stays on the stack only if EVERY use is known-safe:
+   - a field read/write target (v.x, v.x = e, v.x += e) of a var field
+   - an == / != operand
+   - the receiver of a call to a method that keeps `this` (method_this_safe)
+   - re-initialization `v = new C(...)` (same class)
+   Anything else — call/ctor argument, store, return, throw, alias
+   (`var b = v`, `c ? v : w`), array literal, method value, any use from a
+   closure nested deeper than the declaration — is an escape. The constructor
+   itself must be this-safe. *)
 let analyze_escapes (f : tfunc) : (int, tclass) Hashtbl.t =
   let stack_vars = Hashtbl.create 16 in
-  let escaped_vars = Hashtbl.create 16 in
-  
-  (* Mark a variable as escaped *)
-  let mark_escaped v_id =
-    Hashtbl.replace escaped_vars v_id true;
-    Hashtbl.remove stack_vars v_id
+  let candidates = Hashtbl.create 16 in   (* v_id -> class *)
+  let cand_depth = Hashtbl.create 16 in   (* v_id -> closure depth of its declaration *)
+  (* FIBERUS_ESCAPE_STATS bookkeeping: `new` sites bound to each var, and the
+     first reason the var escaped. *)
+  let var_sites = Hashtbl.create 16 in
+  let var_escape = Hashtbl.create 16 in
+  let note_site p r =
+    if !stats_enabled && not (Hashtbl.mem site_reasons (site_key p)) then
+      Hashtbl.replace site_reasons (site_key p) r
   in
-  
-  (* Check if an expression references a tracked variable *)
-  let rec get_local_var_id e =
-    match e.eexpr with
-    | TLocal v -> Some v.v_id
-    | TParenthesis e -> get_local_var_id e
+  let note_var_site v_id p =
+    if !stats_enabled then Hashtbl.add var_sites v_id p
+  in
+  let rec strip e = match e.eexpr with
+    | TParenthesis e1 | TMeta (_, e1) | TCast (e1, None) -> strip e1
+    | _ -> e
+  in
+  let candidate e =
+    match (strip e).eexpr with
+    | TLocal v when Hashtbl.mem candidates v.v_id -> Some v
     | _ -> None
   in
-  
-  (* Mark variable as escaped if it's a tracked allocation *)
-  let mark_if_tracked e =
-    match get_local_var_id e with
-    | Some v_id when Hashtbl.mem stack_vars v_id -> mark_escaped v_id
+  let mark_escaped reason v_id =
+    if not (Hashtbl.mem var_escape v_id) then Hashtbl.replace var_escape v_id reason;
+    Hashtbl.remove stack_vars v_id
+  in
+  (* Why a `new C` can't bind a stack candidate (None = it can). *)
+  let new_block_reason c =
+    match class_block_reason c with
+    | Some r -> Some r
+    | None ->
+        (match c.cl_constructor with
+         | Some ctor when not (method_this_safe c ctor) -> Some r_ctor_this
+         | _ -> None)
+  in
+  (* A value flows into an escaping context. *)
+  let escapes reason e =
+    match (strip e).eexpr with
+    | TLocal v when Hashtbl.mem candidates v.v_id -> mark_escaped reason v.v_id
+    | TNew (c, _, _) ->
+        note_site (strip e).epos (match new_block_reason c with Some r -> r | None -> direct_of reason)
     | _ -> ()
   in
-  
-  (* Recursively analyze an expression for escapes *)
-  let rec analyze e =
+
+  (* depth = closure nesting (0 = the function itself). A closure body is a
+     frame of its own: its locals can live there, but a use from a deeper
+     closure than the declaration is a capture. *)
+  let rec walk depth e =
+    let walk_e = walk depth in
+    let captured v = Hashtbl.find cand_depth v.v_id <> depth in
+    let safe_use v = if captured v then mark_escaped r_capture v.v_id in
     match e.eexpr with
-    (* Track new allocations assigned to local variables *)
-    | TVar (v, Some { eexpr = TNew (c, _, args) }) when can_stack_alloc_class c ->
-        (* Only track if not already escaped, and only if the variable's declared
-           type is compatible with concrete class access. Variables typed as Dynamic
-           will be used with dynamic dispatch (fib_dynamic_get_field etc.) which
-           requires FibDynamic boxing, not a concrete class pointer. *)
+    | TVar (v, Some ({ eexpr = TNew (c, _, args) } as enew)) ->
         let v_tc = FiberusTypeUtils.tc_type_of (follow v.v_type) in
-        if not (Hashtbl.mem escaped_vars v.v_id) && v_tc <> FiberusAst.TCFibDynamic then
-          Hashtbl.replace stack_vars v.v_id c;
-        (* Constructor arguments escape - they're stored in the new object's fields *)
-        List.iter (fun arg ->
-          mark_if_tracked arg;
-          analyze arg
-        ) args
-    
-    (* Reassignment to a tracked variable - the NEW value might escape *)
-    | TBinop (OpAssign, { eexpr = TLocal v }, ({ eexpr = TNew (c, _, args) })) 
-        when can_stack_alloc_class c ->
-        (* If reassigning, keep tracking if it's still a direct TNew *)
-        let v_tc = FiberusTypeUtils.tc_type_of (follow v.v_type) in
-        if not (Hashtbl.mem escaped_vars v.v_id) && v_tc <> FiberusAst.TCFibDynamic then
-          Hashtbl.replace stack_vars v.v_id c;
-        (* Constructor arguments escape - they're stored in the new object's fields *)
-        List.iter (fun arg ->
-          mark_if_tracked arg;
-          analyze arg
-        ) args
-    
-    (* Assignment to field - RHS escapes *)
-    | TBinop (OpAssign, { eexpr = TField _ }, rhs) ->
-        mark_if_tracked rhs;
-        analyze rhs
-    
-    (* Assignment to array - RHS escapes *)
-    | TBinop (OpAssign, { eexpr = TArray _ }, rhs) ->
-        mark_if_tracked rhs;
-        analyze rhs
-    
-    (* Return - value escapes *)
-    | TReturn (Some e) ->
-        mark_if_tracked e;
-        analyze e
-    
-    (* Throw - value escapes *)
-    | TThrow e ->
-        mark_if_tracked e;
-        analyze e
-    
-    (* Function call - all arguments escape (conservative) *)
-    (* Exception: field access on tracked var is OK (e.g., val.i) *)
+        (match new_block_reason c with
+         | Some r -> note_site enew.epos r
+         | None when v_tc = FiberusAst.TCFibDynamic -> note_site enew.epos r_dynamic
+         | None ->
+             Hashtbl.replace candidates v.v_id c;
+             Hashtbl.replace cand_depth v.v_id depth;
+             Hashtbl.replace stack_vars v.v_id c;
+             note_var_site v.v_id enew.epos);
+        List.iter (fun a -> escapes r_ctor a; walk_e a) args
+
+    | TBinop (OpAssign, lhs, rhs) when candidate lhs <> None ->
+        let v = Option.get (candidate lhs) in
+        (match (strip rhs).eexpr with
+         | TNew (c, _, args) when Hashtbl.find candidates v.v_id == c && not (captured v) ->
+             note_var_site v.v_id (strip rhs).epos;
+             List.iter (fun a -> escapes r_ctor a; walk_e a) args
+         | _ ->
+             mark_escaped r_other v.v_id;
+             walk_e rhs)
+
+    | TBinop (OpAssign, { eexpr = TField (obj, _) }, rhs) ->
+        escapes r_field rhs;
+        walk_e obj;
+        walk_e rhs
+
+    | TBinop (OpAssign, { eexpr = TArray (arr, idx) }, rhs) ->
+        escapes r_array rhs;
+        walk_e arr; walk_e idx; walk_e rhs
+
+    | TBinop ((OpEq | OpNotEq), a, b) ->
+        List.iter (fun x -> match candidate x with Some v -> safe_use v | None -> walk_e x) [a; b]
+
+    | TField (obj, FInstance (_, _, cf)) when candidate obj <> None ->
+        let v = Option.get (candidate obj) in
+        (match cf.cf_kind with
+         | Var _ -> safe_use v
+         | Method _ -> mark_escaped r_other v.v_id)   (* bound method value *)
+
+    | TCall ({ eexpr = TField (obj, FInstance (c, _, cf)) }, args) when candidate obj <> None ->
+        let v = Option.get (candidate obj) in
+        (match cf.cf_kind with
+         | Method _ when method_this_safe c cf -> safe_use v
+         | Method _ -> mark_escaped r_method_this v.v_id
+         | Var _ -> safe_use v);   (* calling a function stored in a field *)
+        List.iter (fun a -> escapes r_call a; walk_e a) args
+
     | TCall (func, args) ->
-        (* The function itself might be a tracked var (if it's a closure field) *)
-        analyze func;
-        (* All arguments escape *)
-        List.iter (fun arg ->
-          mark_if_tracked arg;
-          analyze arg
-        ) args
-    
-    (* Closure/function expression - captured variables escape *)
-    | TFunction tf ->
-        (* Any variable used in the closure body that's from outer scope escapes *)
-        let rec find_captures e =
-          match e.eexpr with
-          | TLocal v ->
-              (* If this variable is tracked, it's being captured - mark escaped *)
-              if Hashtbl.mem stack_vars v.v_id then
-                mark_escaped v.v_id
-          | _ -> Type.iter find_captures e
-        in
-        find_captures tf.tf_expr
-    
-    (* Field access is OK - we're just reading from the object *)
-    | TField (obj, _) ->
-        analyze obj
-    
-    (* Array access is OK for reading *)
-    | TArray (arr, idx) ->
-        analyze arr;
-        analyze idx
-    
-    (* Constructor call in other contexts - arguments escape *)
-    | TNew (_, _, args) ->
-        List.iter (fun arg ->
-          mark_if_tracked arg;
-          analyze arg
-        ) args
-    
-    (* Default: recurse into sub-expressions *)
-    | _ ->
-        Type.iter analyze e
+        walk_e func;
+        List.iter (fun a -> escapes r_call a; walk_e a) args
+
+    | TNew (c, _, args) ->
+        note_site e.epos (match new_block_reason c with Some r -> r | None -> r_direct_other);
+        List.iter (fun a -> escapes r_ctor a; walk_e a) args
+
+    | TArrayDecl items ->
+        List.iter (fun a -> escapes r_array a; walk_e a) items
+
+    | TReturn (Some e1) -> escapes r_return e1; walk_e e1
+    | TThrow e1 -> escapes r_throw e1; walk_e e1
+
+    | TFunction tf -> walk (depth + 1) tf.tf_expr
+
+    (* any other occurrence: alias, ternary arm, switch subject, ... *)
+    | TLocal v when Hashtbl.mem candidates v.v_id -> mark_escaped r_other v.v_id
+
+    | _ -> Type.iter walk_e e
   in
-  
-  (* Analyze the function body *)
-  analyze f.tf_expr;
-  
-  (* Return only non-escaped variables *)
+  walk 0 f.tf_expr;
+
+  (* Each var-bound site: stack if its var stayed tracked, else the var's
+     first escape reason. *)
+  if !stats_enabled then
+    Hashtbl.iter (fun v_id p ->
+      note_site p (if Hashtbl.mem stack_vars v_id then r_stack
+                   else match Hashtbl.find_opt var_escape v_id with
+                     | Some r -> r
+                     | None -> r_direct_other)
+    ) var_sites;
+
   stack_vars
 
 (* Check if a variable can be stack allocated based on escape analysis results *)

@@ -1328,6 +1328,11 @@ let gen_header ctx com =
 	spr ctx "#include \"hashmap.h\"\n";
 	spr ctx "#include \"gc/gc.h\"\n";
 	spr ctx "#include \"stack_macros.h\"\n";
+	if !FiberusEscape.stats_enabled then begin
+		spr ctx "\n/* -D FIBERUS_ESCAPE_STATS: runtime hits per `new`-site escape reason */\n";
+		spr ctx "extern unsigned long long fib_esc_hits[];\n";
+		spr ctx "#define FIB_ESC_HIT(r) ((void)__atomic_fetch_add(&fib_esc_hits[r], 1ull, __ATOMIC_RELAXED))\n"
+	end;
 	spr ctx "#include \"closure.h\"\n";
 	spr ctx "#include \"scheduler.h\"\n";
 	spr ctx "#include \"counter.h\"\n";
@@ -2073,6 +2078,9 @@ let generate com =
 	   detector epoch-wrap artifact — see fiberus 455de39). -D
 	   FIBERUS_YOUNG_ESCAPE_OFF restores the old force-mature rule. *)
 	FiberusEscape.young_escape := not (Gctx.raw_defined com "FIBERUS_YOUNG_ESCAPE_OFF");
+	(* -D FIBERUS_ESCAPE_STATS: per-site stack-allocation reasons, counted at
+	   runtime and reported with the GC stats at exit (see FiberusEscape). *)
+	FiberusEscape.stats_enabled := Gctx.raw_defined com "FIBERUS_ESCAPE_STATS";
 	let ctx = {
 		com = com;
 		buf = Buffer.create 16000;
@@ -2304,12 +2312,38 @@ let generate com =
 	FiberusSourceWriter.write_decl w (TCDFunc main_entry_func);
 	spr ctx (FiberusSourceWriter.contents w);
 
+	if !FiberusEscape.stats_enabled then begin
+		let reasons = FiberusEscape.stats_reasons in
+		print ctx "unsigned long long fib_esc_hits[%d];\n" (Array.length reasons);
+		spr ctx "#include <signal.h>\n";
+		spr ctx "static int fib_esc_reported;\n";
+		spr ctx "static void fib_esc_report(void) {\n";
+		spr ctx "\tif (fib_esc_reported) return;\n";
+		spr ctx "\tfib_esc_reported = 1;\n";
+		spr ctx "\tstatic const char* names[] = {";
+		Array.iter (fun n -> print ctx " \"%s\"," n) reasons;
+		spr ctx " };\n";
+		spr ctx "\tunsigned long long total = 0;\n";
+		print ctx "\tfor (int i = 0; i < %d; i++) total += fib_esc_hits[i];\n" (Array.length reasons);
+		spr ctx "\tfprintf(stderr, \"=== Escape stats: %llu class `new` executions ===\\n\", total);\n";
+		print ctx "\tfor (int i = 0; i < %d; i++) if (fib_esc_hits[i])\n" (Array.length reasons);
+		spr ctx "\t\tfprintf(stderr, \"  %-26s %14llu  %5.1f%%\\n\", names[i], fib_esc_hits[i], 100.0 * (double)fib_esc_hits[i] / (double)total);\n";
+		spr ctx "\tgc_print_stats();\n";
+		spr ctx "}\n";
+		(* Servers never leave scheduler_run: `kill -USR2` prints the report
+		   on demand (not async-signal-safe; a stats build only). *)
+		spr ctx "static void fib_esc_report_signal(int sig) { (void)sig; fib_esc_reported = 0; fib_esc_report(); }\n\n"
+	end;
 	spr ctx "int main(int argc, char** argv) {\n";
 	spr ctx "\t/* Capture argv for Sys.args() (stores raw pointers; Array<String> built lazily) */\n";
 	spr ctx "\tfib_sys_set_args(argc, argv);\n";
 	spr ctx "\tvolatile int _gc_stack_base_marker;\n\n";
 	spr ctx "\t/* 1. Initialize GC (data structures only, no allocation yet) */\n";
 	spr ctx "\tgc_init();\n\n";
+	if !FiberusEscape.stats_enabled then begin
+		spr ctx "\tatexit(fib_esc_report);  /* Sys.exit() */\n";
+		spr ctx "\tsignal(SIGUSR2, fib_esc_report_signal);\n\n"
+	end;
 	spr ctx "\t/* 2. Initialize scheduler (creates ThreadBlockCache + FiberGCContext for main)\n";
 	spr ctx "\t *    Main thread becomes fiber 0 with proper context */\n";
 	spr ctx "\tscheduler_init((void*)&_gc_stack_base_marker);\n\n";
@@ -2369,12 +2403,15 @@ let generate com =
 	spr ctx "#ifdef FIBERUS_TRACY\n";
 	spr ctx "\tTracyCZoneEnd(_main_zone);\n";
 	spr ctx "#endif\n\n";
+	if !FiberusEscape.stats_enabled then
+		spr ctx "\tfib_esc_report();\n\n";
 	spr ctx "\t/* 7. Cleanup */\n";
 	spr ctx "\tscheduler_shutdown();\n";
 	spr ctx "\tgc_shutdown();\n";
 	spr ctx "\treturn 0;\n";
 	spr ctx "}\n";
 
+	if !FiberusEscape.stats_enabled then prerr_string (FiberusEscape.stats_summary ());
 	let main_file = src_dir ^ "/fiberus_entry.c" in
 	let ch = open_out_bin main_file in
 	output_string ch (Buffer.contents ctx.buf);

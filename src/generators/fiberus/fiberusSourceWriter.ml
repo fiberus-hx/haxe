@@ -159,7 +159,12 @@ let check_boxable (e : tc_expr) : unit =
       "conversion of native C type %s to Dynamic" (tc_type_to_string e.ctype))) e.cpos
 
 let rec write_expr (w : writer) (e : tc_expr) : unit =
-  write_expr_kind w e.cexpr e.ctype
+  match e.cexpr with
+  | TCENew _ when !FiberusEscape.stats_enabled ->
+      writef w "(FIB_ESC_HIT(%d), " (FiberusEscape.site_reason e.cpos);
+      write_expr_kind w e.cexpr e.ctype;
+      write w ")"
+  | _ -> write_expr_kind w e.cexpr e.ctype
 
 and write_expr_kind (w : writer) (ek : tc_expr_kind) (t : tc_type) : unit =
   match ek with

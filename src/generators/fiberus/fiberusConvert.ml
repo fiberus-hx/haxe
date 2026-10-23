@@ -2344,7 +2344,7 @@ and convert_binop_expr ctx op e1 e2 result_tc pos =
           end else ([], []) in
           let this_arg = mk_expr (TCELocal name) (TCFibClass class_name) in
           let init_call = TCSExpr (mk_expr (TCECall (TCTFunc (class_name ^ "_init"), this_arg :: init_args)) TCVoid) in
-          let reset_stmt = TCSRaw (compound_lit ^ ";") in
+          let reset_stmt = TCSRaw (compound_lit ^ ";" ^ (if !FiberusEscape.stats_enabled then " FIB_ESC_HIT(0);" else "")) in
           { (mk_expr_pos (TCELocal name) result_type pos) with
             pending_stmts = args_pending @ [reset_stmt; init_call] }
       | _ ->
@@ -7138,8 +7138,8 @@ and convert_tvar_stmt (ctx : conv_ctx) (v : tvar) (init_opt : texpr option) : tc
        *    (FORWARDED unset) and the barrier returns obj unchanged. Mirrors
        *    Microsoft's OpenJDK stack-allocation JEP (2024). *)
       let struct_decl = TCSRaw (Printf.sprintf
-        "struct { unsigned int _stack_hdr[2]; %s body; } _stack_%s = { { 0u, 0u }, { ._obj.clazz = &%s_class } };"
-        class_name name class_name) in
+        "struct { unsigned int _stack_hdr[2]; %s body; } _stack_%s = { { 0u, 0u }, { ._obj.clazz = &%s_class } };%s"
+        class_name name class_name (if !FiberusEscape.stats_enabled then " FIB_ESC_HIT(0);" else "")) in
       (* 2. Declare the pointer variable pointing to the .body inside the
        *    wrapper struct. *)
       let ptr_decl = TCSVar { vd_name = name; vd_type = TCFibClass class_name;
