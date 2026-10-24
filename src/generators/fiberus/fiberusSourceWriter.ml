@@ -1662,8 +1662,8 @@ let unbox_from_dynamic (arg_name : string) (t : tc_type) : string =
   | TCFibClosure -> Printf.sprintf "(FibClosure*)fib_dynamic_to_object(%s)" arg_name
   | TCFibDynamic -> arg_name  (* Pass through unchanged *)
   | TCFibEnum name -> enum_unbox_dynamic name arg_name
-  (* Typed array params: convert (identity when already that class); a cast
-     made the callee read FibDynamic cells as raw scalars. *)
+  (* Typed array params: convert (in place, identity kept); a cast made the
+     callee read FibDynamic cells as raw scalars. *)
   | TCFibArray TCArrInt -> Printf.sprintf "fib_array_to_int_array((FibArray*)fib_dynamic_to_array(%s))" arg_name
   | TCFibArray TCArrFloat -> Printf.sprintf "fib_array_to_float_array((FibArray*)fib_dynamic_to_array(%s))" arg_name
   | TCFibArray TCArrBool -> Printf.sprintf "fib_array_to_bool_array((FibArray*)fib_dynamic_to_array(%s))" arg_name
