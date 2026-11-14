@@ -708,6 +708,21 @@ let rec needs_gc_tracking = function
   | TCRaw "FibWeakMapKeyIterator*" | TCRaw "FibWeakMapValueIterator*" -> true
   | _ -> false
 
+(* Runtime macros that cannot collect, yield or park: the write barrier
+ * (remembered-set insert under a spinlock) and the SATB log (append to the
+ * thread's buffer). A call to one of them is not a safepoint. *)
+let no_safepoint_call = function
+  | TCTMacro ("FIBRIX_SATB_LOG" | "FIBRIX_SATB_LOG_DYNAMIC"
+             | "FIBRIX_WRITE_BARRIER" | "FIBRIX_WRITE_BARRIER_DYNAMIC") -> true
+  | _ -> false
+
+(* A forwarded temp (FiberusForward): a bare local that holds
+ * fib_follow_forward(_gc.slot) for one safepoint-free region. *)
+let fwd_temp_prefix = "_fib_fw"
+let is_fwd_temp (name : string) : bool =
+  let n = String.length fwd_temp_prefix in
+  String.length name > n && String.sub name 0 n = fwd_temp_prefix
+
 (* Does any statement in [stmts] (nested blocks, branches, loops, switch
  * cases, try bodies and catches included) satisfy [p]? *)
 let rec stmts_exist (p : tc_stmt -> bool) (stmts : tc_stmt list) : bool =

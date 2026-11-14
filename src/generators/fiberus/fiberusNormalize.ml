@@ -447,11 +447,18 @@ and normalize_stmt (s : tc_stmt) : tc_stmt list =
   | TCSThrow e -> let (pre, e', _) = norm_top e in pre @ [TCSThrow e']
   | TCSGCFrameAssign (f, slot, e) ->
       let (pre, e', sl) = norm_top e in pre @ [TCSGCFrameAssign (f, slot, e')] @ clears_for sl
-  (* Control-flow conditions / scrutinees are left VERBATIM (their pending flush
-   * exactly as baseline). Conditions are re-evaluated (loops) or rare gap sites;
-   * normalizing only the bodies is the safe Phase-1 scope — lifting out of a
-   * loop condition would hoist it above the loop. *)
-  | TCSIf (c, t, eo) -> [TCSIf (c, normalize_body t, Option.map normalize_body eo)]
+  (* An `if` condition is evaluated exactly once, before both branches, so it
+   * is normalized like a statement expression: its preludes go above the `if`.
+   * Left verbatim it kept the C operand-order hazard (2026-11-14, utest
+   * testAnonWalkWhileObjectMoves: `if (Std.string(obj) != <slot>)` emitted
+   * fib_string_eq(<allocating call>, <slot read>); the slot was loaded first,
+   * a minor in the call moved the string, the compare read the old copy). *)
+  | TCSIf (c, t, eo) ->
+      let (pre, c', sl) = norm_top c in
+      pre @ [TCSIf (c', normalize_body t, Option.map normalize_body eo)] @ clears_for sl
+  (* Loop conditions and switch scrutinees are left VERBATIM (their pending
+   * flush exactly as baseline): a loop condition is re-evaluated, lifting out
+   * of it would hoist it above the loop. *)
   | TCSWhile (c, body, dw) -> [TCSWhile (c, normalize_body body, dw)]
   | TCSFor (init, cond, incr, body) -> [TCSFor (init, cond, incr, normalize_body body)]
   | TCSSwitch sw ->

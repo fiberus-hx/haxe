@@ -286,10 +286,21 @@ let root_at_safepoints
     (stmts : tc_stmt list) : tc_stmt list =
   if not !enabled then stmts
   else begin
+    (* Before the analysis: its temps are bare managed locals like any other. *)
+    let stmts = FiberusForward.run ~frame_name stmts in
     L.reset ();
     register_params params;
     L.register_all_managed stmts;
     let live = L.analyze stmts in
+    (* A forwarded temp never crosses a safepoint by construction. One that
+     * does shows a defect in the region rules of FiberusForward (the slot it
+     * gets below keeps the generated code correct). *)
+    if !debug_assertions then
+      SS.iter (fun n ->
+        if is_fwd_temp n then
+          failwith (Printf.sprintf
+            "FiberusForward: temp %S is live across a safepoint" n)
+      ) live;
     (* Filter out names that are ALREADY in the GCFrame (params, ANF temps
      * already slotted by Normalize, etc.) so we don't double-slot them. *)
     let to_slot = SS.filter (fun n ->

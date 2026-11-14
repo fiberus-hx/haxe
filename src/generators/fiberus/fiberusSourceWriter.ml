@@ -158,6 +158,19 @@ let check_boxable (e : tc_expr) : unit =
     FiberusError.error (FiberusError.UnsupportedFeature (Printf.sprintf
       "conversion of native C type %s to Dynamic" (tc_type_to_string e.ctype))) e.cpos
 
+(* A forwarded temp of FiberusForward (casts allowed around it): the load
+ * barrier ran when the temp was set, so a use needs none. *)
+let rec is_fwd_expr (e : tc_expr) : bool =
+  match e.cexpr with
+  | TCELocal name -> is_fwd_temp name
+  | TCECast (_, s) -> is_fwd_expr s
+  | _ -> false
+
+(* The check at a field access: null check plus load barrier, or the null
+ * check alone for a forwarded temp. *)
+let deref_check (obj : tc_expr) : string =
+  if is_fwd_expr obj then "fib_nn" else "fib_null_check"
+
 let rec write_expr (w : writer) (e : tc_expr) : unit =
   match e.cexpr with
   | TCENew _ when !FiberusEscape.stats_enabled ->
@@ -197,13 +210,13 @@ and write_expr_kind (w : writer) (ek : tc_expr_kind) (t : tc_type) : unit =
   (* Variables & Fields *)
   | TCELocal name -> write w name
   | TCEStatic (cls, field) -> writef w "%s_%s" cls field
-  | TCEField (obj, field) -> write w "fib_null_check("; write_expr w obj; writef w ")->%s" field
-  | TCEArrow (obj, field) -> write w "fib_null_check("; write_expr w obj; writef w ")->%s" field
+  | TCEField (obj, field) | TCEArrow (obj, field) ->
+      write w (deref_check obj); write w "("; write_expr w obj; writef w ")->%s" field
   | TCEDot (obj, field) -> write_expr w obj; writef w ".%s" field
   | TCEDeref e -> write w "(*"; write_expr w e; write w ")"
   | TCEAddrOf e -> write w "(&"; write_expr w e; write w ")"
   | TCEParentField (obj, parent_type, field) ->
-      writef w "((%s*)fib_null_check(" parent_type;
+      writef w "((%s*)%s(" parent_type (deref_check obj);
       write_expr w obj;
       writef w "))->%s" field
   
@@ -318,7 +331,7 @@ and write_expr_kind (w : writer) (ek : tc_expr_kind) (t : tc_type) : unit =
           | TCECast (_, e') -> is_literal e'
           | _ -> false
         in
-        if needs_wrap && not (is_literal arg) then begin
+        if needs_wrap && not (is_literal arg) && not (is_fwd_expr arg) then begin
           write w "((";
           write_type w arg.ctype;
           write w ")fib_follow_forward((void*)(";
@@ -360,20 +373,22 @@ and write_expr_kind (w : writer) (ek : tc_expr_kind) (t : tc_type) : unit =
          catchable "Null Object Reference" on a null receiver, as for field
          access) so it lands on the canonical mature copy even if the local
          slot still holds a stale pre-evacuation address. *)
+      (* A forwarded temp as receiver needs no further barrier. *)
+      let fwd = if is_fwd_expr obj then "" else "fib_follow_forward" in
       if is_interface then begin
-        write w "))({ void** _ivt = ((FibObject*)fib_null_check((void*)(";
+        writef w "))({ void** _ivt = ((FibObject*)%s((void*)(" (deref_check obj);
         write_expr w obj;
-        writef w ")))->clazz->ivtable; _ivt ? _ivt[%d] : ((FibObject*)fib_follow_forward((void*)(" slot;
+        writef w ")))->clazz->ivtable; _ivt ? _ivt[%d] : ((FibObject*)%s((void*)(" slot fwd;
         write_expr w obj;
         writef w ")))->clazz->vtable[%d]; }))(" slot
       end else begin
-        write w "))((FibObject*)fib_null_check((void*)(";
+        writef w "))((FibObject*)%s((void*)(" (deref_check obj);
         write_expr w obj;
         writef w ")))->clazz->vtable[%d])(" slot
       end;
       write w "((";
       write_type w this_type;
-      write w ")fib_follow_forward((void*)(";
+      writef w ")%s((void*)(" fwd;
       write_expr w obj;
       write w ")))";
       List.iter (fun arg ->
@@ -1189,7 +1204,7 @@ and write_stmt (w : writer) (s : tc_stmt) : unit =
   
   (* Fiber integration *)
   | TCSYieldPoint ->
-      write w "FIBER_YIELD_POINT();";
+      write w "FIBER_LOOP_POLL(_fib_yc);";
       newline w
   | TCSForceMature inner ->
       write w "gc_force_mature_begin();";
@@ -1232,7 +1247,13 @@ and write_var_decl (w : writer) (vd : tc_var_decl) : unit =
        | TCFibClass t, TCFibClass c when t <> c ->
            write w "("; write_type w vd.vd_type; write w ")"
        | _ -> ());
-      write_expr w e
+      if is_fwd_temp vd.vd_name then begin
+        (* The one load barrier of the temp's region (FiberusForward). *)
+        write w "("; write_type w vd.vd_type; write w ")fib_follow_forward((void*)(";
+        write_expr w e;
+        write w "))"
+      end else
+        write_expr w e
   | None -> ()
 
 (* A non-void body whose every path returns inside nested blocks (exhaustive
@@ -1287,6 +1308,15 @@ let field_desc_tag (t : tc_type) : string =
   | TCFibObjectMap | TCFibWeakMap | TCFibBytesData | TCFiber | TCPointer _ -> "FIB_TYPE_OBJECT"
   | tc when is_map_iterator_type tc -> "FIB_TYPE_OBJECT"
   | _ -> "FIB_FD_OPAQUE"  (* native C value or pointer (@:native / @:structAccess): not boxable *)
+
+(* The back-edge counter of FIBER_LOOP_POLL (TCSYieldPoint). Every function body
+ * declares it: a loop can also sit in an expression block, which a statement
+ * scan does not see; the C compiler drops it where no loop uses it. Volatile
+ * in a function with try: it changes between setjmp and longjmp. *)
+let write_loop_poll_counter (w : writer) (body : tc_stmt list) : unit =
+  if stmts_exist (function TCSTry _ -> true | _ -> false) body then write w "volatile ";
+  write w "__attribute__((unused)) uint32_t _fib_yc = 0;";
+  newline w
 
 let write_decl (w : writer) (d : tc_decl) : unit =
   match d with
@@ -1366,6 +1396,7 @@ let write_decl (w : writer) (d : tc_decl) : unit =
       if fd.fd_args = [] then write w "void";
       write w ") ";
       with_block w (fun () ->
+        write_loop_poll_counter w fd.fd_body;
         List.iter (write_stmt w) fd.fd_body;
         write_unreachable_end w fd.fd_ret fd.fd_body
       );
@@ -1729,6 +1760,7 @@ let write_closure_impl (w : writer) (cl : tc_closure) ~(debug_level : int) : uni
     newline w
   end;
   
+  write_loop_poll_counter w cl.cl_body;
   (* Body already contains GCFrame prologue, statements, and epilogue *)
   List.iter (write_stmt w) cl.cl_body;
   write_unreachable_end w cl.cl_ret cl.cl_body;

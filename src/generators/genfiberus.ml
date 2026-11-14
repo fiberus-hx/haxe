@@ -2050,6 +2050,12 @@ let generate com =
 	   Measured at +16ms (~0.02%) on the full alexandria build — default ON,
 	   fail-closed. -D FIBERUS_GCROOT_NOASSERT opts out. *)
 	FiberusGcRoot.debug_assertions := not (Gctx.raw_defined com "FIBERUS_GCROOT_NOASSERT");
+	(* One load barrier per pointer and safepoint-free region (FiberusForward);
+	   -D FIBERUS_FWD_OFF prints the barrier at every access again. *)
+	FiberusForward.enabled := not (Gctx.raw_defined com "FIBERUS_FWD_OFF");
+	(* A function body with no safepoint gets no GCFrame and no entry safe point
+	   (FiberusForward.leaf_body); -D FIBERUS_LEAF_OFF keeps the frame. *)
+	FiberusForward.leaf_enabled := not (Gctx.raw_defined com "FIBERUS_LEAF_OFF");
 	(* Relaxed this-alias transitive-sharing sink in the fiber-capture escape
 	   analysis (nursery-allocate fiber-closure locals passed to this.method(...)
 	   calls). Default ON since 2026-07-28: task#35 residual closed (2 consecutive

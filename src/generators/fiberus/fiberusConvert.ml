@@ -8077,23 +8077,27 @@ let convert_class_method ctx name (func : tfunc) is_static class_name =
   ctx.closures <- body_ctx.closures @ ctx.closures;
   ctx.closure_counter <- body_ctx.closure_counter;
   ctx.spawn_counter <- body_ctx.spawn_counter;
-  (* Build prologue: FIB_GC_CTX + GCFrame declaration *)
-  let prologue = ref [] in
-  prologue := [TCSGCCtx];
-  (* Suppress -Wunused-parameter for scalar (non-GC) parameters that may not
-     be referenced in the body (e.g., encoding, index).  GC-rooted params are
-     always used because they're assigned into the GC frame. *)
-  List.iter (fun arg ->
-    if not (Hashtbl.mem frame_rooted_vars arg.fa_name) then
-      prologue := !prologue @ [TCSExpr (mk_expr (TCECast (TCVoid, mk_expr (TCELocal arg.fa_name) arg.fa_type)) TCVoid)]
-  ) tc_args;
   (* Build frame info with all accumulated slots (params + body locals + temps) *)
   let frame_info = gc_frame_build_info_with_inits body_ctx !param_inits in
-  let has_gc_slots = frame_info.gfi_slots <> [] in
+  (* A body with no safepoint needs no frame, no FIB_GC_CTX and no entry safe
+     point (FiberusForward.leaf_body). *)
+  let leaf =
+    if body_ctx.gc_local_count = 0 then FiberusForward.leaf_body frame_info body_stmts else None in
+  let has_gc_slots = leaf = None && frame_info.gfi_slots <> [] in
+  (* Build prologue: FIB_GC_CTX + GCFrame declaration *)
+  let prologue = ref [] in
+  if leaf = None then prologue := [TCSGCCtx];
+  (* Suppress -Wunused-parameter for scalar (non-GC) parameters that may not
+     be referenced in the body (e.g., encoding, index).  GC-rooted params are
+     always used because they're assigned into the GC frame (not in a leaf). *)
+  List.iter (fun arg ->
+    if leaf <> None || not (Hashtbl.mem frame_rooted_vars arg.fa_name) then
+      prologue := !prologue @ [TCSExpr (mk_expr (TCECast (TCVoid, mk_expr (TCELocal arg.fa_name) arg.fa_type)) TCVoid)]
+  ) (if leaf <> None then fd_args else tc_args);
   if has_gc_slots then
     prologue := !prologue @ [TCSGCFrameDecl frame_info];
   (* GC safe point — now that roots are in frame *)
-  prologue := !prologue @ [TCSGCSafePoint];
+  if leaf = None then prologue := !prologue @ [TCSGCSafePoint];
   (* Stack frame for source mapping *)
   if ctx.debug_level > 0 then begin
     let file = strip_file func.tf_expr.epos.pfile in
@@ -8115,7 +8119,9 @@ let convert_class_method ctx name (func : tfunc) is_static class_name =
     fd_name = func_name;
     fd_ret = ret_type;
     fd_args = fd_args;
-    fd_body = !prologue @ (if has_gc_slots then gc_ensure_frame_pops frame_name body_stmts else body_stmts) @ epilogue;
+    fd_body = !prologue @ (match leaf with
+      | Some body -> body
+      | None -> if has_gc_slots then gc_ensure_frame_pops frame_name body_stmts else body_stmts) @ epilogue;
     fd_static = false;
     fd_inline = false;
     fd_attrs = [];
@@ -8356,16 +8362,20 @@ let convert_constructor ctx (c : tclass) =
             ctx.closures <- init_body_ctx.closures @ ctx.closures;
             ctx.closure_counter <- init_body_ctx.closure_counter;
             ctx.spawn_counter <- init_body_ctx.spawn_counter;
-            let init_prologue = ref [TCSGCCtx] in
+            let frame_info = gc_frame_build_info_with_inits init_body_ctx !param_inits in
+            (* Leaf body: no frame, no FIB_GC_CTX (mirrors convert_class_method). *)
+            let leaf =
+              if init_body_ctx.gc_local_count = 0 then FiberusForward.leaf_body frame_info init_body_stmts else None in
+            let init_body_stmts = match leaf with Some body -> body | None -> init_body_stmts in
+            let init_prologue = ref (if leaf = None then [TCSGCCtx] else []) in
             (* Suppress -Wunused-parameter for scalar (non-GC) constructor params
                that may not be referenced in the body (mirrors convert_class_method). *)
             List.iter (fun arg ->
-              if not (Hashtbl.mem frame_rooted_vars arg.fa_name) then
+              if leaf <> None || not (Hashtbl.mem frame_rooted_vars arg.fa_name) then
                 init_prologue := !init_prologue @ [TCSExpr (mk_expr (TCECast (TCVoid, mk_expr (TCELocal arg.fa_name) arg.fa_type)) TCVoid)]
-            ) tc_args;
+            ) (if leaf <> None then { fa_name = "this"; fa_type = TCFibClass class_name } :: tc_args else tc_args);
             let init_epilogue = ref [] in
-            let frame_info = gc_frame_build_info_with_inits init_body_ctx !param_inits in
-            let has_gc_slots = frame_info.gfi_slots <> [] in
+            let has_gc_slots = leaf = None && frame_info.gfi_slots <> [] in
             if has_gc_slots then
               init_prologue := !init_prologue @ [TCSGCFrameDecl frame_info];
             (* Pop any legacy temp roots (from stack-alloc fields) + frame pop *)

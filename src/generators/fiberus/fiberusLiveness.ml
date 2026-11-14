@@ -214,6 +214,7 @@ let rec is_allocating (e : tc_expr) : bool =
  * local held across them. *)
 let rec expr_contains_call (e : tc_expr) : bool =
   match e.cexpr with
+  | TCECall (t, args) when no_safepoint_call t -> List.exists expr_contains_call args
   | TCECall _ | TCEVtableCall _ | TCEDynamicCall _ | TCEClosureCall _ -> true
   | TCENew _ -> true                          (* triggers allocator → GC *)
   | TCEStringConcat _ -> true                 (* allocator call *)
@@ -233,6 +234,26 @@ let rec expr_contains_call (e : tc_expr) : bool =
       expr_contains_call lhs || expr_contains_call rhs
   | TCEComma es -> List.exists expr_contains_call es
   | TCEBlock (_, Some r) -> expr_contains_call r
+  | _ -> false
+
+(* STRICT test: true only when [e] certainly has no safepoint. Every node kind
+ * listed here prints as a plain C operator or memory access (and the barrier
+ * macros of [no_safepoint_call]); every other kind counts as a safepoint.
+ * [expr_contains_call] above has the opposite default, so a pass that removes
+ * a check must use this one. *)
+let rec expr_no_safepoint (e : tc_expr) : bool =
+  e.pending_stmts = [] &&
+  match e.cexpr with
+  | TCEInt _ | TCEInt64 _ | TCEFloat _ | TCEString _ | TCERawString _ | TCEBool _
+  | TCENull | TCEThis | TCESizeOf _ | TCELocal _ | TCEStatic _ | TCEEnumConst _ -> true
+  | TCEField (s, _) | TCEArrow (s, _) | TCEDot (s, _) | TCEParentField (s, _, _)
+  | TCEDeref s | TCEUnop (_, s) | TCECast (_, s) | TCEEnumIndex s | TCEEnumParam (s, _) ->
+      expr_no_safepoint s
+  | TCEBinop (_, a, b) | TCEAssign (a, b) | TCEAssignOp (_, a, b) ->
+      expr_no_safepoint a && expr_no_safepoint b
+  | TCETernary (c, t, f) -> expr_no_safepoint c && expr_no_safepoint t && expr_no_safepoint f
+  | TCEComma es -> List.for_all expr_no_safepoint es
+  | TCECall (t, args) when no_safepoint_call t -> List.for_all expr_no_safepoint args
   | _ -> false
 
 let stmt_is_safepoint (s : tc_stmt) : bool =
