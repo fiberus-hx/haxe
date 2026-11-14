@@ -99,6 +99,9 @@ let s_path (p, s) =
 let flat_path path =
   let p, s = path in
   let escape str = String.concat "__" (ExtString.String.nsplit str "_") in
+  (* The impl class of a @:native("T*") abstract (haxe.io.BytesData) has the
+     path "T*"; it is emitted when its methods survive (-dce no). *)
+  let escape str = String.concat "Ptr" (ExtString.String.nsplit (escape str) "*") in
   match p with
   | [] -> escape s
   | _ -> String.concat "_" (List.map escape p) ^ "_" ^ escape s

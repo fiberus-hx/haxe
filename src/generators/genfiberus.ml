@@ -1180,7 +1180,7 @@ let gen_enum_thunks (info : enum_info) : string =
 	let w = FiberusSourceWriter.create () in
 	let raw s = FiberusSourceWriter.write_raw w s in
 	List.iter (fun ci ->
-		let constr_full = Printf.sprintf "%s_%s" info.ei_name ci.eci_name in
+		let constr_full = Printf.sprintf "%s_%s" info.ei_name ci.eci_cname in
 		let arg_types = List.map (fun (_, tc_t, _) -> tc_t) ci.eci_params in
 		let params_sig = String.concat ", " (
 			"FibClosure* _closure" :: List.mapi (fun i _ -> Printf.sprintf "FibDynamic _arg%d" i) arg_types
@@ -1206,7 +1206,7 @@ let gen_enum_meta (info : enum_info) ~(has_haxe_meta : bool) : string =
 	(* Emit constructor metadata array - includes typed/dynamic thunk pointers *)
 	Buffer.add_string buf (Printf.sprintf "static const FibEnumConstrMeta %s_constrs[] = {\n" info.ei_name);
 	List.iter (fun ci ->
-		let constr_full = Printf.sprintf "%s_%s" info.ei_name ci.eci_name in
+		let constr_full = Printf.sprintf "%s_%s" info.ei_name ci.eci_cname in
 		Buffer.add_string buf (Printf.sprintf "\t{ \"%s\", %d, %d, (void*)_enum_typed_%s, (void*)_enum_dyn_%s },\n"
 			ci.eci_name ci.eci_index (List.length ci.eci_params) constr_full constr_full)
 	) info.ei_constructors;
@@ -1296,6 +1296,7 @@ let gen_header ctx com =
 	spr ctx "#include <unistd.h>\n";
 	spr ctx "#include <dirent.h>\n";
 	spr ctx "#include <time.h>\n";
+	spr ctx "#include <locale.h>\n";
 	spr ctx "#include <math.h>\n";
 	spr ctx "#include \"fiber.h\"\n";
 	spr ctx "#include \"scheduler.h\"\n";
@@ -1661,7 +1662,7 @@ let gen_header ctx com =
 				| TFun (args, _) ->
 					(* Filter out void-typed enum constructor parameters *)
 					let filtered_args = List.filter (fun (_, _, t) -> not (is_void_type t)) args in
-					print ctx "%s %s_%s(" (flat_path e.e_path) (flat_path e.e_path) name;
+					print ctx "%s %s_%s(" (flat_path e.e_path) (flat_path e.e_path) (ident name);
 					let args_str = String.concat ", " (List.map (fun (n, _, t) ->
 						s_type_with_name ctx t (ident n)
 					) filtered_args) in
@@ -1669,7 +1670,7 @@ let gen_header ctx com =
 					spr ctx ");";
 					newline ctx
 				| _ ->
-					print ctx "extern const %s %s_%s;" (flat_path e.e_path) (flat_path e.e_path) name;
+					print ctx "extern const %s %s_%s;" (flat_path e.e_path) (flat_path e.e_path) (ident name);
 					newline ctx
 			) e.e_constrs
 		| _ -> ()

@@ -22,6 +22,7 @@ open FiberusTypeUtils
 (* Information about an enum constructor *)
 type enum_constr_info = {
   eci_name: string;              (* Constructor name *)
+  eci_cname: string;             (* C symbol suffix: escaped like the use sites (ident) *)
   eci_index: int;                (* Enum index *)
   eci_params: (string * tc_type * Type.t) list;  (* name, C type, Haxe type *)
   eci_has_params: bool;          (* Has parameters (needs function) *)
@@ -43,6 +44,7 @@ let get_enum_constr_info (ef : tenum_field) : enum_constr_info =
       ) args in
       {
         eci_name = ef.ef_name;
+        eci_cname = ident ef.ef_name;
         eci_index = ef.ef_index;
         eci_params = filtered_params;
         eci_has_params = filtered_params <> [];
@@ -50,6 +52,7 @@ let get_enum_constr_info (ef : tenum_field) : enum_constr_info =
   | _ ->
       {
         eci_name = ef.ef_name;
+        eci_cname = ident ef.ef_name;
         eci_index = ef.ef_index;
         eci_params = [];
         eci_has_params = false;
@@ -97,7 +100,7 @@ let build_enum_info (e : tenum) : enum_info =
 let gen_enum_def (info : enum_info) : tc_enum_def =
   let constrs = List.map (fun ci ->
     {
-      ec_name = ci.eci_name;
+      ec_name = ci.eci_cname;
       ec_index = ci.eci_index;
       ec_params = List.map (fun (name, tc_t, _) -> (name, tc_t)) ci.eci_params;
     }
@@ -189,7 +192,7 @@ let gen_enum_constructor_func (info : enum_info) (ci : enum_constr_info) : tc_fu
   in
   
   {
-    fd_name = info.ei_name ^ "_" ^ ci.eci_name;
+    fd_name = info.ei_name ^ "_" ^ ci.eci_cname;
     fd_ret = enum_type;
     fd_args = args;
     fd_body = body;
@@ -202,7 +205,7 @@ let gen_enum_constructor_func (info : enum_info) (ci : enum_constr_info) : tc_fu
 let gen_enum_const_decl (info : enum_info) (ci : enum_constr_info) : tc_decl =
   let enum_type = TCFibEnum info.ei_name in
   TCDVar {
-    vd_name = info.ei_name ^ "_" ^ ci.eci_name;
+    vd_name = info.ei_name ^ "_" ^ ci.eci_cname;
     vd_type = enum_type;
     vd_init = Some (mk_expr (TCERaw (Printf.sprintf "{ ._meta = &%s_meta, .index = %d }" info.ei_name ci.eci_index)) enum_type);
     vd_static = false;

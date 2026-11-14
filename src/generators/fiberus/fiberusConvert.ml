@@ -2440,6 +2440,14 @@ and convert_binop_expr ctx op e1 e2 result_tc pos =
         wrap_with_gc_extraction_ctx (Some ctx)
           (fun a b -> mk_expr (TCEStringConcat (a, b)) TCFibString) cur s2) pos
 
+  (* String field of an anonymous/dynamic object: the field read is a call,
+     not an lvalue, so the generic string path below cannot assign to it. *)
+  | OpAssignOp OpAdd when is_string_op && tc_type_of e1.Type.etype = TCFibString
+      && (match e1.Type.eexpr with
+          | Type.TField (_, (Type.FAnon _ | Type.FDynamic _)) -> true
+          | _ -> false) ->
+      convert_anon_field_compound_assign ctx OpAdd e1 e2 pos
+
   | OpAssignOp OpAdd when is_string_op ->
       let e1_expr = convert_expr ctx e1 in
       let e2_expr = convert_expr ctx e2 in
@@ -3721,6 +3729,29 @@ and convert_anon_field_compound_assign ctx inner_op e1 e2 pos =
       let field_name = mk_raw_string field_name_str in
       (* Read old value *)
       let old_dyn = mk_expr (TCECall (TCTFunc "fib_field_get", [obj_safe; field_name])) TCFibDynamic in
+      let obj_ptr, extra_pending =
+        (match obj_safe.cexpr with
+        | TCELocal _ | TCEField _ | TCEArrow _ | TCEDot _ | TCEDeref _ ->
+          (mk_expr (TCEAddrOf obj_safe) (TCPointer TCFibDynamic), [])
+        | _ ->
+          let tmp_name = gen_gc_temp_name () in
+          let tmp_decl = TCSVar { vd_name = tmp_name; vd_type = TCFibDynamic; vd_init = Some obj_safe; vd_static = false; vd_const = false; vd_volatile = false } in
+          let tmp_ref = mk_expr (TCELocal tmp_name) TCFibDynamic in
+          (mk_expr (TCEAddrOf tmp_ref) (TCPointer TCFibDynamic), [tmp_decl]))
+      in
+      if inner_op = Ast.OpAdd && val_tc = TCFibString then begin
+        (* String field: concatenate (a C binop would add pointers). The new
+           string goes to a rooted temp: it is read again after the set call. *)
+        let concat = wrap_with_gc_extraction_ctx (Some ctx)
+          (fun a b -> mk_expr (TCEStringConcat (a, b)) TCFibString)
+          (coerce_to_type old_dyn TCFibString) (ensure_string ctx e2 val_expr) in
+        let result_ref, result_stmts, roots = extract_force_ctx (Some ctx) concat in
+        let set_call = mk_expr_pos (TCECall (TCTFunc set_func,
+          [obj_ptr; field_name; coerce_to_type result_ref TCFibDynamic])) TCVoid pos in
+        { result_ref with
+          pending_stmts = obj_cache_stmts @ extra_pending @ result_stmts @ [TCSExpr set_call];
+          gc_roots = obj_safe.gc_roots + concat.gc_roots + roots }
+      end else
       (* When the field type is Dynamic, determine compute type from RHS so we
          can unbox old value, compute at concrete type, then box back.
          e.g. expected.line += lineShift where .line is Dynamic but lineShift is Int *)
@@ -3760,16 +3791,6 @@ and convert_anon_field_compound_assign ctx inner_op e1 e2 pos =
       let result_ref = mk_expr (TCELocal result_name) compute_tc in
       (* Box and write back *)
       let boxed_new = coerce_to_type result_ref TCFibDynamic in
-      let obj_ptr, extra_pending =
-        (match obj_safe.cexpr with
-        | TCELocal _ | TCEField _ | TCEArrow _ | TCEDot _ | TCEDeref _ ->
-          (mk_expr (TCEAddrOf obj_safe) (TCPointer TCFibDynamic), [])
-        | _ ->
-          let tmp_name = gen_gc_temp_name () in
-          let tmp_decl = TCSVar { vd_name = tmp_name; vd_type = TCFibDynamic; vd_init = Some obj_safe; vd_static = false; vd_const = false; vd_volatile = false } in
-          let tmp_ref = mk_expr (TCELocal tmp_name) TCFibDynamic in
-          (mk_expr (TCEAddrOf tmp_ref) (TCPointer TCFibDynamic), [tmp_decl]))
-      in
       let set_call = mk_expr_pos (TCECall (TCTFunc set_func, [obj_ptr; field_name; boxed_new])) TCVoid pos in
       (* Result is the temp holding the new value *)
       { result_ref with

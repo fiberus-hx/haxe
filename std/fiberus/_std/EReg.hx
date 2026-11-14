@@ -215,5 +215,5 @@
 	static var escapeRegExpRe = ~/[\[\]{}()*+?.\\\^$|]/g;
 
 	function toString():String
-		return 'EReg($r)';
+		return "EReg";
 }
