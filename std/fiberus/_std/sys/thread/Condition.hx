@@ -1,37 +1,60 @@
 /*
  * Fiberus - Fiber Runtime for Haxe
- * Condition.hx - Not supported on Fiberus target.
+ * Condition.hx - condition variable for fibers
  */
 
 package sys.thread;
 
 @:coreApi
 class Condition {
+	var mutex:Mutex;
+	var queueMutex:Mutex;
+	var waiters:Array<Lock>;
+
 	public function new():Void {
-		throw "sys.thread.Condition is not supported on Fiberus target";
+		mutex = new Mutex();
+		queueMutex = new Mutex();
+		waiters = [];
 	}
 
 	public function acquire():Void {
-		throw "sys.thread.Condition is not supported on Fiberus target";
+		mutex.acquire();
 	}
 
 	public function tryAcquire():Bool {
-		throw "sys.thread.Condition is not supported on Fiberus target";
+		return mutex.tryAcquire();
 	}
 
 	public function release():Void {
-		throw "sys.thread.Condition is not supported on Fiberus target";
+		mutex.release();
 	}
 
 	public function wait():Void {
-		throw "sys.thread.Condition is not supported on Fiberus target";
+		// In the queue before the mutex is free: a signal between the release
+		// and the wait is counted by the Lock and not lost.
+		var w = new Lock();
+		queueMutex.acquire();
+		waiters.push(w);
+		queueMutex.release();
+		mutex.release();
+		w.wait();
+		mutex.acquire();
 	}
 
 	public function signal():Void {
-		throw "sys.thread.Condition is not supported on Fiberus target";
+		queueMutex.acquire();
+		var w = waiters.shift();
+		queueMutex.release();
+		if (w != null)
+			w.release();
 	}
 
 	public function broadcast():Void {
-		throw "sys.thread.Condition is not supported on Fiberus target";
+		queueMutex.acquire();
+		var all = waiters;
+		waiters = [];
+		queueMutex.release();
+		for (w in all)
+			w.release();
 	}
 }

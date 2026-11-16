@@ -1,25 +1,42 @@
 /*
  * Fiberus - Fiber Runtime for Haxe
- * Deque.hx - Not supported on Fiberus target.
+ * Deque.hx - double-ended queue between fibers
  */
 
 package sys.thread;
 
 @:coreApi
 class Deque<T> {
+	var items:Array<T>;
+	var mutex:Mutex;
+	var available:Lock; // one release for each item
+
 	public function new():Void {
-		throw "sys.thread.Deque is not supported on Fiberus target";
+		items = [];
+		mutex = new Mutex();
+		available = new Lock();
 	}
 
 	public function add(i:T):Void {
-		throw "sys.thread.Deque is not supported on Fiberus target";
+		mutex.acquire();
+		items.push(i);
+		mutex.release();
+		available.release();
 	}
 
 	public function push(i:T):Void {
-		throw "sys.thread.Deque is not supported on Fiberus target";
+		mutex.acquire();
+		items.unshift(i);
+		mutex.release();
+		available.release();
 	}
 
 	public function pop(block:Bool):Null<T> {
-		throw "sys.thread.Deque is not supported on Fiberus target";
+		if (!available.wait(block ? null : 0))
+			return null;
+		mutex.acquire();
+		var i = items.shift();
+		mutex.release();
+		return i;
 	}
 }

@@ -1,25 +1,29 @@
 /*
  * Fiberus - Fiber Runtime for Haxe
- * Semaphore.hx - Not supported on Fiberus target.
+ * Semaphore.hx - counting semaphore for fibers
  */
 
 package sys.thread;
 
 @:coreApi
 class Semaphore {
+	var lock:Lock;
+
 	public function new(value:Int):Void {
-		throw "sys.thread.Semaphore is not supported on Fiberus target";
+		lock = new Lock();
+		for (_ in 0...value)
+			lock.release();
 	}
 
 	public function acquire():Void {
-		throw "sys.thread.Semaphore is not supported on Fiberus target";
+		lock.wait();
 	}
 
 	public function tryAcquire(?timeout:Float):Bool {
-		throw "sys.thread.Semaphore is not supported on Fiberus target";
+		return lock.wait(timeout == null ? 0 : timeout);
 	}
 
 	public function release():Void {
-		throw "sys.thread.Semaphore is not supported on Fiberus target";
+		lock.release();
 	}
 }

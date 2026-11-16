@@ -123,6 +123,17 @@ extern class Fiber {
 	public static function getThreadId():Int;
 
 	/**
+	 * Returns the unique id of the running fiber (0 outside a fiber).
+	 * An id is never used again, also when the runtime reuses a fiber.
+	 */
+	public static function currentId():haxe.Int64;
+
+	/**
+	 * Returns the id of the fiber that runs the program's `main()`.
+	 */
+	public static function mainId():haxe.Int64;
+
+	/**
 	 * Spawns multiple fibers with automatic round-robin distribution across threads.
 	 * 
 	 * More efficient than calling spawnAny in a loop for large batches because:

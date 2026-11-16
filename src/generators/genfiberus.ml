@@ -2378,7 +2378,7 @@ let generate com =
 	end;
 	(* Spawn main as a fiber on thread 0 (main thread's queue) *)
 	spr ctx "\t/* 5. Spawn main code as fiber on thread 0 (main thread's queue) */\n";
-	spr ctx "\tscheduler_spawn_sized(FIBER_STACK_MAIN, _fiberus_main_entry, NULL);\n\n";
+	spr ctx "\tFiber_setMain(scheduler_spawn_sized(FIBER_STACK_MAIN, _fiberus_main_entry, NULL));\n\n";
 	(* Tracy zone wraps scheduler_run which includes main fiber execution *)
 	spr ctx "#ifdef FIBERUS_TRACY\n";
 	spr ctx "\tTracyCZoneN(_main_zone, \"main\", 1);\n";
