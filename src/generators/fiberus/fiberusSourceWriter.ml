@@ -816,8 +816,8 @@ and write_expr_kind (w : writer) (ek : tc_expr_kind) (t : tc_type) : unit =
   | TCEMethodClosure mc ->
       if mc.mc_is_static then begin
         (* Static method - no captures *)
-        writef w "fib_closure_create((void*)%s, (void*)%s, 0, %d)"
-          mc.mc_thunk_name mc.mc_dyn_thunk_name mc.mc_arg_count
+        writef w "fib_closure_method(fib_closure_create((void*)%s, (void*)%s, 0, %d), \"%s\")"
+          mc.mc_thunk_name mc.mc_dyn_thunk_name mc.mc_arg_count mc.mc_method
       end else begin
         (* Instance method - capture 'this' in captures[0].
          * Determine the correct FibDynamic boxing for the 'this' pointer based on its type. *)
@@ -827,8 +827,8 @@ and write_expr_kind (w : writer) (ek : tc_expr_kind) (t : tc_type) : unit =
         in
         if obj_is_string then begin
           (* String methods: capture as FibDynamic string, not FibObject *)
-          writef w "_fib_closure_cap1(fib_closure_create((void*)%s, (void*)%s, 1, %d), fib_dynamic_string("
-            mc.mc_thunk_name mc.mc_dyn_thunk_name mc.mc_arg_count;
+          writef w "_fib_closure_cap1(fib_closure_method(fib_closure_create((void*)%s, (void*)%s, 1, %d), \"%s\"), fib_dynamic_string("
+            mc.mc_thunk_name mc.mc_dyn_thunk_name mc.mc_arg_count mc.mc_method;
           (match mc.mc_obj with
            | Some obj -> write_expr w obj
            | None -> write w "NULL");
@@ -836,8 +836,8 @@ and write_expr_kind (w : writer) (ek : tc_expr_kind) (t : tc_type) : unit =
         end else begin
           (* Object methods: use FIB_METHOD_CLOSURE macro (wraps with fib_dynamic_object) *)
           write w "FIB_METHOD_CLOSURE(";
-          writef w "(void*)%s, (void*)%s, %d, (FibObject*)"
-            mc.mc_thunk_name mc.mc_dyn_thunk_name mc.mc_arg_count;
+          writef w "(void*)%s, (void*)%s, %d, \"%s\", (FibObject*)"
+            mc.mc_thunk_name mc.mc_dyn_thunk_name mc.mc_arg_count mc.mc_method;
           (match mc.mc_obj with
            | Some obj -> write_expr w obj
            | None -> write w "NULL");
@@ -1517,8 +1517,8 @@ let write_decl (w : writer) (d : tc_decl) : unit =
         writef w "static const FibMethodDesc %s_static_methods[] = " cm.cm_var_name;
         with_block w (fun () ->
           List.iter (fun md ->
-            writef w "{ \"%s\", (void*)%s, (void*)%s, %d },"
-              md.md_name md.md_thunk_name md.md_dyn_thunk_name md.md_arg_count;
+            writef w "{ \"%s\", (void*)%s, (void*)%s, %d, \"%s.%s\" },"
+              md.md_name md.md_thunk_name md.md_dyn_thunk_name md.md_arg_count cm.cm_var_name md.md_name;
             newline w
           ) cm.cm_static_methods
         );

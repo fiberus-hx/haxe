@@ -3022,32 +3022,15 @@ and convert_binop_expr ctx op e1 e2 result_tc pos =
         let target_tc = if e1_expr.ctype <> TCFibDynamic then e1_expr.ctype
                         else if e2_expr.ctype <> TCFibDynamic then e2_expr.ctype
                         else TCFibDynamic in
-        if target_tc = TCFibDynamic then begin
-          (* Both sides are FibDynamic — use fib_dynamic_equals for proper type-aware comparison *)
-          let eq_call = mk_expr_pos (TCECall (TCTFunc "fib_dynamic_equals", [e1_expr; e2_expr])) TCBool pos in
+        if target_tc = TCFibDynamic || target_tc = TCFibClosure then begin
+          (* Both sides are FibDynamic, or one is a closure (boxed here) — fib_dynamic_equals
+             compares by type; two closures go to fib_closure_equals. *)
+          let eq_call = mk_expr_pos (TCECall (TCTFunc "fib_dynamic_equals",
+            [box_if_needed TCFibDynamic e1_expr; box_if_needed TCFibDynamic e2_expr])) TCBool pos in
           let result = if op = OpNotEq then
             mk_expr_pos (TCEUnop (TCUNot, eq_call)) TCBool pos
           else eq_call in
           { result with
-            pending_stmts = e1_expr.pending_stmts @ e2_expr.pending_stmts @ result.pending_stmts;
-            gc_roots = e1_expr.gc_roots + e2_expr.gc_roots }
-        end else if target_tc = TCFibClosure then begin
-          (* Dynamic vs Closure: extract dynamic to closure, then use structural equality *)
-          let dyn_expr = if e1_expr.ctype = TCFibDynamic then e1_expr else e2_expr in
-          let e1_ex = extract_fib_dynamic e1_expr target_tc in
-          let e2_ex = extract_fib_dynamic e2_expr target_tc in
-          let eq_call = mk_expr_pos (TCECall (TCTFunc "fib_closure_equals", [e1_ex; e2_ex])) TCBool pos in
-          let null_type = mk_expr_pos (TCERaw "FIB_TYPE_NULL") TCInt32 pos in
-          let type_field = mk_expr_pos (TCEDot (dyn_expr, "type")) TCInt32 pos in
-          let result = if op = OpEq then
-            let not_null = mk_expr_pos (TCEBinop (TCOpNeq, type_field, null_type)) TCBool pos in
-            mk_expr_pos (TCEBinop (TCOpBoolAnd, not_null, eq_call)) TCBool pos
-          else
-            let is_null = mk_expr_pos (TCEBinop (TCOpEq, type_field, null_type)) TCBool pos in
-            let not_eq = mk_expr_pos (TCEUnop (TCUNot, eq_call)) TCBool pos in
-            mk_expr_pos (TCEBinop (TCOpBoolOr, is_null, not_eq)) TCBool pos
-          in
-          { result with 
             pending_stmts = e1_expr.pending_stmts @ e2_expr.pending_stmts @ result.pending_stmts;
             gc_roots = e1_expr.gc_roots + e2_expr.gc_roots }
         end else begin
@@ -4481,6 +4464,7 @@ and convert_field_access ctx obj fa result_tc pos =
             mc_dyn_thunk_name = dyn_thunk_name;
             mc_is_static = true;
             mc_arg_count = arg_count;
+            mc_method = class_name ^ "." ^ cf.cf_name;
             mc_obj = None;
           }) TCFibClosure pos
       | Method MethDynamic ->
@@ -4782,6 +4766,42 @@ and convert_field_access ctx obj fa result_tc pos =
       let this_expr = if vtable_slot <> None then
         Some "(FibObject*)fib_dynamic_to_object(_c->captures[0])"
       else this_expr in
+      (* A class method that some class overrides: the closure runs the implementation of
+         the receiver's class through the vtable, as a call does (`base.m` taken on a
+         subclass instance ran the method of the static type). The vtable entry has the
+         signature of the class that defines the slot; when the one of `c` differs (an
+         override with other C types), the closure comes from the receiver's method table. *)
+      let class_slot =
+        if is_static || c_func <> None || FiberusVtable.is_interface c then None
+        else match ctx.vtable_ctx with
+          | Some vt when FiberusVtable.is_overridden vt c cf ->
+              Option.map (fun si -> si.FiberusVtable.slot_index) (FiberusVtable.get_vtable_slot vt c cf)
+          | _ -> None
+      in
+      let slot_has_this_signature =
+        let def = FiberusVtable.find_defining_class c cf.cf_name in
+        match List.find_opt (fun f -> f.cf_name = cf.cf_name) def.cl_ordered_fields with
+        | Some def_cf -> (match Type.follow def_cf.cf_type with
+            | TFun (args, ret) ->
+                List.map (fun (_, _, t) -> tc_type_of t) args = List.map snd arg_types
+                && tc_type_of ret = ret_type
+            | _ -> false)
+        | None -> false
+      in
+      if class_slot <> None && not slot_has_this_signature then begin
+        let field_name = mk_raw_string cf.cf_name in
+        let raw = wrap_single_gc_extraction_ctx (Some ctx) (fun safe_obj ->
+          let dyn_obj = coerce_to_type safe_obj TCFibDynamic in
+          mk_expr_inherit (TCECall (TCTFunc "fib_field_get", [dyn_obj; field_name])) TCFibDynamic [dyn_obj]
+        ) obj_expr in
+        if result_tc <> TCFibDynamic then coerce_to_type raw result_tc else raw
+      end else
+      let thunk_name, dyn_thunk_name, vtable_slot, this_expr = match class_slot with
+        | Some _ ->
+            let n = Printf.sprintf "__%s_%s_vthunk" class_name method_name in
+            (n, n ^ "_dyn", class_slot, Some "(FibObject*)fib_dynamic_to_object(_c->captures[0])")
+        | None -> (thunk_name, dyn_thunk_name, vtable_slot, this_expr)
+      in
       (* Register the thunk for later generation *)
       let defaults = match cf.cf_expr with
         | Some { Type.eexpr = Type.TFunction f } ->
@@ -4818,6 +4838,7 @@ and convert_field_access ctx obj fa result_tc pos =
         mc_dyn_thunk_name = dyn_thunk_name;
         mc_is_static = is_static;
         mc_arg_count = arg_count;
+        mc_method = if is_static then class_name ^ "." ^ cf.cf_name else cf.cf_name;
         mc_obj = mc_obj;
       }) TCFibClosure pos
   

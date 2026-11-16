@@ -193,6 +193,7 @@ and tc_expr_kind =
       mc_dyn_thunk_name: string;             (* Dynamic thunk function name *)
       mc_is_static: bool;                    (* Static methods don't capture 'this' *)
       mc_arg_count: int;                     (* Number of method arguments *)
+      mc_method: string;                     (* FibClosure.method: Haxe name; "Class.name" for a static method *)
       mc_obj: tc_expr option;                (* 'this' expr for instance methods; None for static *)
     }
   
