@@ -30,12 +30,13 @@ import haxe.io.Bytes;
  * Provides streaming inflate decompression and a one-shot static run() helper.
  * Uses __fiberus__() intrinsics to call C wrapper functions.
  */
-@:coreApi class Uncompress {
+@:coreApi @:fiberusDestruct("u", "fib_uncompress_close") class Uncompress {
 	var u:fiberus.FibUncompressPtr;
 
 	public function new(?windowBits:Int) {
 		var wb:Int = windowBits != null ? (windowBits : Int) : 15;
 		u = untyped __fiberus__("fib_uncompress_new(", wb, ")");
+		untyped __fiberus__("gc_register_finalizable(", this, ")");
 	}
 
 	public function execute(src:Bytes, srcPos:Int, dst:Bytes, dstPos:Int):{done:Bool, read:Int, write:Int} {
@@ -63,6 +64,7 @@ import haxe.io.Bytes;
 
 	public function close():Void {
 		untyped __fiberus__("fib_uncompress_close(", u, ")");
+		u = untyped __fiberus__("NULL");
 	}
 
 	public static function run(src:Bytes, ?bufsize:Int):Bytes {

@@ -209,10 +209,24 @@
 	}
 
 	public static function escape(s:String):String {
-		return escapeRegExpRe.map(s, function(r) return "\\" + r.matched(0));
+		var buf = new StringBuf();
+		var i = 0;
+		var len = s.length;
+		while (i < len) {
+			var c = s.charCodeAt(i);
+			switch (c) {
+				case '['.code | ']'.code | '{'.code | '}'.code | '('.code | ')'.code
+				   | '*'.code | '+'.code | '?'.code | '.'.code | '\\'.code | '^'.code
+				   | '$'.code | '|'.code:
+					buf.addChar('\\'.code);
+					buf.addChar(c);
+				default:
+					buf.addChar(c);
+			}
+			i++;
+		}
+		return buf.toString();
 	}
-
-	static var escapeRegExpRe = ~/[\[\]{}()*+?.\\\^$|]/g;
 
 	function toString():String
 		return "EReg";

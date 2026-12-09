@@ -1,11 +1,14 @@
 package sys.ssl;
 
-@:coreApi
+@:coreApi @:fiberusDestruct("__ptr", "fib_ssl_key_free")
 class Key {
 	var __k:haxe.Int64; /* FibSSLKey* stored as intptr_t */
+	var __ptr:fiberus.FibSSLKeyPtr;
 
 	function new(k:haxe.Int64) {
 		__k = k;
+		__ptr = untyped __fiberus__("(FibSSLKey*)", k);
+		untyped __fiberus__("gc_register_finalizable(", this, ")");
 	}
 
 	public static function loadFile(file:String, ?isPublic:Bool, ?pass:String):Key {
@@ -25,11 +28,11 @@ class Key {
 		var r:Int;
 		if (pass != null) {
 			r = untyped __fiberus__("fib_ssl_key_parse_pem((FibSSLKey*)", key,
-				", (const unsigned char*)fib_string_data(", data, "), fib_string_length(", data,
-				") + 1, (const unsigned char*)fib_string_data(", pass, "), fib_string_length(", pass, "), ", isPublic, ")");
+				", (const unsigned char*)fib_string_data(", data, "), fib_string_byte_length(", data,
+				") + 1, (const unsigned char*)fib_string_data(", pass, "), fib_string_byte_length(", pass, "), ", isPublic, ")");
 		} else {
 			r = untyped __fiberus__("fib_ssl_key_parse_pem((FibSSLKey*)", key,
-				", (const unsigned char*)fib_string_data(", data, "), fib_string_length(", data,
+				", (const unsigned char*)fib_string_data(", data, "), fib_string_byte_length(", data,
 				") + 1, NULL, 0, ", isPublic, ")");
 		}
 		if (r != 0) {

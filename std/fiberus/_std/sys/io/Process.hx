@@ -81,7 +81,7 @@ private class ProcessOutput extends haxe.io.Output {
 	}
 }
 
-@:coreApi
+@:coreApi @:fiberusDestruct("proc", "fib_process_destroy")
 class Process {
 	var proc:FibProcessPtr;
 
@@ -102,6 +102,7 @@ class Process {
 		var isNull:Bool = untyped __fiberus__("(", proc, " == NULL)");
 		if (isNull)
 			throw "Process creation failure : " + cmd;
+		untyped __fiberus__("gc_register_finalizable(", this, ")");
 
 		var stdinStream:haxe.io.Output = new ProcessOutput(proc);
 		var stdoutStream:haxe.io.Input = new ProcessInput(proc, true);

@@ -1,14 +1,17 @@
 package sys.ssl;
 
-@:coreApi
+@:coreApi @:fiberusDestruct("__ptr", "fib_ssl_cert_free")
 class Certificate {
 	var __x:haxe.Int64; /* FibSSLCert* stored as intptr_t */
+	var __ptr:fiberus.FibSSLCertPtr;
 	var __h:Null<Certificate>; /* head reference to prevent GC of chain root */
 
 	@:allow(sys.ssl.Socket)
 	function new(x:haxe.Int64, ?h:Certificate) {
 		__x = x;
+		__ptr = untyped __fiberus__("(FibSSLCert*)", x);
 		__h = h;
+		untyped __fiberus__("gc_register_finalizable(", this, ")");
 	}
 
 	public static function loadFile(file:String):Certificate {
@@ -41,7 +44,7 @@ class Certificate {
 			throw "Failed to allocate certificate";
 		/* mbedTLS requires PEM to be null-terminated, str is already null-terminated in FibString */
 		var r:Int = untyped __fiberus__("fib_ssl_cert_parse_pem((FibSSLCert*)", cert,
-			", (const unsigned char*)fib_string_data(", str, "), fib_string_length(", str, ") + 1)");
+			", (const unsigned char*)fib_string_data(", str, "), fib_string_byte_length(", str, ") + 1)");
 		if (r < 0) {
 			untyped __fiberus__("fib_ssl_cert_free((FibSSLCert*)", cert, ")");
 			throw "Failed to parse PEM certificate";
@@ -80,19 +83,8 @@ class Certificate {
 	}
 
 	function get_altNames():Array<String> {
-		/* Get alt names from C as FibArray* of FibDynamic (FIB_TYPE_STRING) */
-		var arr:haxe.Int64 = untyped __fiberus__("(intptr_t)fib_ssl_cert_altnames((FibSSLCert*)", __x, ")");
-		if (arr == 0)
-			return [];
-		var result:Array<String> = [];
-		var len:Int = untyped __fiberus__("((FibArray*)", arr, ")->length");
-		var i = 0;
-		while (i < len) {
-			var s:String = untyped __fiberus__("(FibString*)fib_array_get((FibArray*)", arr, ", ", i, ").data.ptrVal");
-			result.push(s);
-			i++;
-		}
-		return result;
+		var result:Array<String> = untyped __fiberus__("fib_ssl_cert_altnames((FibSSLCert*)", __x, ")");
+		return result == null ? [] : result;
 	}
 
 	public function subject(field:String):Null<String> {
@@ -140,7 +132,7 @@ class Certificate {
 
 	public function add(pem:String):Void {
 		var r:Int = untyped __fiberus__("fib_ssl_cert_parse_pem((FibSSLCert*)", __x,
-			", (const unsigned char*)fib_string_data(", pem, "), fib_string_length(", pem, ") + 1)");
+			", (const unsigned char*)fib_string_data(", pem, "), fib_string_byte_length(", pem, ") + 1)");
 		if (r < 0)
 			throw "Failed to add PEM certificate";
 	}

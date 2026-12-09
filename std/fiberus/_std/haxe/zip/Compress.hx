@@ -30,11 +30,12 @@ import haxe.io.Bytes;
  * Provides streaming deflate compression and a one-shot static run() helper.
  * Uses __fiberus__() intrinsics to call C wrapper functions.
  */
-@:coreApi class Compress {
+@:coreApi @:fiberusDestruct("c", "fib_compress_close") class Compress {
 	var c:fiberus.FibCompressPtr;
 
 	public function new(level:Int) {
 		c = untyped __fiberus__("fib_compress_new(", level, ")");
+		untyped __fiberus__("gc_register_finalizable(", this, ")");
 	}
 
 	public function execute(src:Bytes, srcPos:Int, dst:Bytes, dstPos:Int):{done:Bool, read:Int, write:Int} {
@@ -62,6 +63,7 @@ import haxe.io.Bytes;
 
 	public function close():Void {
 		untyped __fiberus__("fib_compress_close(", c, ")");
+		c = untyped __fiberus__("NULL");
 	}
 
 	public static function run(s:Bytes, level:Int):Bytes {
