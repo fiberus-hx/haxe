@@ -243,7 +243,13 @@ let rec find_tostring_func (c : tclass) : string option =
 let rec find_destruct (c : tclass) : (string * string * string) option =
   match List.find_opt (fun (m, _, _) -> m = Meta.Custom ":fiberusDestruct") c.cl_meta with
   | Some (_, [(Ast.EConst (Ast.String (field, _)), _); (Ast.EConst (Ast.String (fn, _)), _)], _) ->
-    Some (flat_path c.cl_path, field, fn)
+    (* Under -dce full, a class used only via static helpers (e.g. Compress.run)
+       has its instance pointer field stripped; no instance can exist, so emit
+       no destructor referencing the dead field. *)
+    if List.exists (fun cf -> cf.cf_name = field) c.cl_ordered_fields then
+      Some (flat_path c.cl_path, field, fn)
+    else
+      None
   | Some _ -> failwith ("@:fiberusDestruct on " ^ s_type_path c.cl_path ^ " expects (\"field\", \"cFreeFn\")")
   | None ->
     match c.cl_super with
