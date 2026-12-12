@@ -58,6 +58,7 @@ class Certificate {
 			"/etc/ssl/certs/ca-certificates.crt", // Debian/Ubuntu/Gentoo
 			"/etc/pki/tls/certs/ca-bundle.crt", // Fedora/RHEL
 			"/etc/ssl/ca-bundle.pem", // OpenSUSE
+			"/etc/ssl/cert.pem", // macOS/BSD
 			"/etc/pki/tls/cacert.pem", // OpenELEC
 			"/etc/ssl/certs", // SLES10/SLES11 (directory)
 			"/system/etc/security/cacerts" // Android
