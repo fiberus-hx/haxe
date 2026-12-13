@@ -348,9 +348,12 @@ let static_var_is_c_function (cf : tclass_field) : bool =
   && has_class_field_flag cf CfFinal
   && (match cf.cf_expr with Some { eexpr = TFunction _ } -> true | _ -> false)
 
+let target_windows = ref false
+
 let closure_ret_needs_dynamic (ret : Type.t) : bool =
   match FiberusTypeUtils.tc_type_of ret with
   | TCFibDynamic -> false
+  | TCVoid -> !target_windows
   | _ -> true
 
 let rec gc_ensure_frame_pops frame_name (stmts : tc_stmt list) : tc_stmt list =

@@ -2067,6 +2067,9 @@ let generate com =
 	(* -D FIBERUS_ESCAPE_STATS: per-site stack-allocation reasons, counted at
 	   runtime and reported with the GC stats at exit (see FiberusEscape). *)
 	FiberusEscape.stats_enabled := Gctx.raw_defined com "FIBERUS_ESCAPE_STATS";
+	FiberusConvert.target_windows :=
+		Gctx.raw_defined com "windows" ||
+		(Globals.is_windows && not (Gctx.raw_defined com "linux") && not (Gctx.raw_defined com "macos"));
 	let ctx = {
 		com = com;
 		buf = Buffer.create 16000;
