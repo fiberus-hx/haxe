@@ -348,12 +348,9 @@ let static_var_is_c_function (cf : tclass_field) : bool =
   && has_class_field_flag cf CfFinal
   && (match cf.cf_expr with Some { eexpr = TFunction _ } -> true | _ -> false)
 
-(* A closure built in generic code returns FibDynamic (16 bytes, RAX:RDX); a
-   call site that knows a concrete return type must not call its typed ->fn
-   unless that type has the same ABI. Only FibDynamic and void are safe. *)
 let closure_ret_needs_dynamic (ret : Type.t) : bool =
   match FiberusTypeUtils.tc_type_of ret with
-  | TCFibDynamic | TCVoid -> false
+  | TCFibDynamic -> false
   | _ -> true
 
 let rec gc_ensure_frame_pops frame_name (stmts : tc_stmt list) : tc_stmt list =
@@ -5511,7 +5508,7 @@ and convert_fiber_spawn ctx spawn_func trampoline_func args pos =
   match args with
   | [arg] ->
       (match extract_fiber_closure ctx arg with
-      | Some (closure_name, impl_name, captures, _arg_count) ->
+      | Some (closure_name, impl_name, captures, arg_count) ->
           (* Generate unique variable names to avoid redefinition errors *)
           let (fc_name, fib_name, _id) = fresh_spawn_vars ctx in
           
@@ -5526,7 +5523,7 @@ and convert_fiber_spawn ctx spawn_func trampoline_func args pos =
             cc_name = closure_name;
             cc_impl_name = impl_name;
             cc_captures = captures;
-            cc_arg_count = 0;  (* Fiber closures take 1 arg (FibDynamic) but dynamic calling not needed *)
+            cc_arg_count = arg_count;
             cc_for_fiber = true;
           }) TCFibClosure in
           
@@ -5589,7 +5586,7 @@ and convert_fiber_spawn ctx spawn_func trampoline_func args pos =
 (* Convert Fiber.spawnOn(threadId, closure) *)
 and convert_fiber_spawn_on ctx tid_expr arg pos =
   match extract_fiber_closure ctx arg with
-  | Some (closure_name, impl_name, captures, _arg_count) ->
+  | Some (closure_name, impl_name, captures, arg_count) ->
       (* Generate unique variable names to avoid redefinition errors *)
       let (fc_name, fib_name, spawn_id) = fresh_spawn_vars ctx in
       let tid_name = Printf.sprintf "_tid%d" spawn_id in
@@ -5610,7 +5607,7 @@ and convert_fiber_spawn_on ctx tid_expr arg pos =
         cc_name = closure_name;
         cc_impl_name = impl_name;
         cc_captures = captures;
-        cc_arg_count = 0;
+        cc_arg_count = arg_count;
         cc_for_fiber = true;
       }) TCFibClosure in
       
@@ -5661,7 +5658,7 @@ and convert_fiber_spawn_on ctx tid_expr arg pos =
 (* Convert Fiber.spawnWithStack(size, closure) *)
 and convert_fiber_spawn_with_stack ctx size_expr arg pos =
   match extract_fiber_closure ctx arg with
-  | Some (closure_name, impl_name, captures, _arg_count) ->
+  | Some (closure_name, impl_name, captures, arg_count) ->
       (* Generate unique variable names to avoid redefinition errors *)
       let (fc_name, fib_name, spawn_id) = fresh_spawn_vars ctx in
       let sz_name = Printf.sprintf "_sz%d" spawn_id in
@@ -5682,7 +5679,7 @@ and convert_fiber_spawn_with_stack ctx size_expr arg pos =
         cc_name = closure_name;
         cc_impl_name = impl_name;
         cc_captures = captures;
-        cc_arg_count = 0;
+        cc_arg_count = arg_count;
         cc_for_fiber = true;
       }) TCFibClosure in
       
@@ -5733,7 +5730,7 @@ and convert_fiber_spawn_with_stack ctx size_expr arg pos =
 (* Convert Fiber.spawnMany(count, body, args) *)
 and convert_fiber_spawn_many ctx count_expr body_arg args_expr pos =
   match extract_fiber_closure ctx body_arg with
-  | Some (closure_name, impl_name, captures, _arg_count) ->
+  | Some (closure_name, impl_name, captures, arg_count) ->
       (* Generate unique variable names to avoid redefinition errors *)
       let (fc_name, _fib_name, spawn_id) = fresh_spawn_vars ctx in
       let cnt_name = Printf.sprintf "_cnt%d" spawn_id in
@@ -5767,7 +5764,7 @@ and convert_fiber_spawn_many ctx count_expr body_arg args_expr pos =
         cc_name = closure_name;
         cc_impl_name = impl_name;
         cc_captures = captures;
-        cc_arg_count = 0;
+        cc_arg_count = arg_count;
         cc_for_fiber = true;
       }) TCFibClosure in
       

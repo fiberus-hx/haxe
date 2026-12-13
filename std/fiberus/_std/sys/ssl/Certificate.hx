@@ -71,6 +71,9 @@ class Certificate {
 					return loadFile(path);
 			}
 		}
+		var cert:haxe.Int64 = untyped __fiberus__("(intptr_t)fib_ssl_cert_load_defaults()");
+		if (cert != 0)
+			return new Certificate(cert);
 		return null;
 	}
 

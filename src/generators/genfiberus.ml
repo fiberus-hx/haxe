@@ -1317,6 +1317,7 @@ let gen_header ctx com =
 	spr ctx "#include \"counter.h\"\n";
 	spr ctx "#include \"iouring.h\"\n";
 	spr ctx "#include \"date.h\"\n";
+	spr ctx "#include \"os/os.h\"\n";
 	spr ctx "#include \"process.h\"\n";
 	spr ctx "#include \"reflect.h\"\n";
 	spr ctx "#include \"ereg.h\"\n";
@@ -1957,7 +1958,7 @@ let gen_runtime_globals gc_roots =
 	let buf = Buffer.create 1024 in
 	Buffer.add_string buf "/* Runtime globals */\n";
 	Buffer.add_string buf "#include \"fiberus_generated.h\"\n";
-	Buffer.add_string buf "#include <execinfo.h> /* uncaught-exception backtrace */\n\n";
+	Buffer.add_string buf "#ifndef _WIN32\n#include <execinfo.h>\n#endif\n\n";
 	Buffer.add_string buf "/* Exception handling - thread-local fallback stack and current exception */\n";
 	Buffer.add_string buf "__thread jmp_buf* _fib_tls_exc_stack[FIB_TLS_EXC_STACK_SIZE];\n";
 	Buffer.add_string buf "__thread int _fib_tls_exc_stack_top = 0;\n";
@@ -1998,9 +1999,9 @@ let gen_runtime_globals gc_roots =
 	(* Where: the fiber, and the C call stack at the throw (fib_throw runs on the thrower's stack,
 	 * before any longjmp). Symbols are hidden, so glibc prints module+offset; addr2line resolves
 	 * them to the generated function (its name carries the Haxe class and method) and line. *)
-	Buffer.add_string buf "\t\tfprintf(stderr, \"  in fiber %llu; C backtrace (symbolize: addr2line -f -e <exe> <+offset>):\\n\", f ? (unsigned long long)f->fiber_id : 0ULL);\n";
+	Buffer.add_string buf "#ifndef _WIN32\n\t\tfprintf(stderr, \"  in fiber %llu; C backtrace (symbolize: addr2line -f -e <exe> <+offset>):\\n\", f ? (unsigned long long)f->fiber_id : 0ULL);\n";
 	Buffer.add_string buf "\t\tvoid* _bt[32];\n";
-	Buffer.add_string buf "\t\tbacktrace_symbols_fd(_bt, backtrace(_bt, 32), 2);\n";
+	Buffer.add_string buf "\t\tbacktrace_symbols_fd(_bt, backtrace(_bt, 32), 2);\n#endif\n";
 	Buffer.add_string buf "\t\texit(1);\n";
 	Buffer.add_string buf "\t}\n";
 	Buffer.add_string buf "}\n\n";

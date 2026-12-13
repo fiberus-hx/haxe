@@ -103,8 +103,9 @@ class Socket {
      * Bind socket to local address.
      */
     public function bind(host:Host, port:Int):Void {
-        // Set SO_REUSEADDR
-        FD.setsockopt(fd, OpenFlags.SOL_SOCKET, OpenFlags.SO_REUSEADDR, 1);
+        if (Sys.systemName() != "Windows") {
+            FD.setsockopt(fd, OpenFlags.SOL_SOCKET, OpenFlags.SO_REUSEADDR, 1);
+        }
         
         var result = FD.bind(fd, host.toString(), port);
         if (result < 0) throw haxe.io.Error.Custom("Bind failed: errno " + (-result));

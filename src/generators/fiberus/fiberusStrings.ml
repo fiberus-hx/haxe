@@ -22,6 +22,7 @@ let c_keywords =
     "_Alignas"; "_Alignof"; "_Atomic"; "_Generic"; "_Noreturn"; "_Static_assert"; "_Thread_local";
     (* Common macros/builtins that should be avoided *)
     "bool"; "true"; "false"; "NULL";
+    "stdin"; "stdout"; "stderr"; "errno";
     (* Fiberus runtime types that shouldn't be shadowed *)
     "FibObject"; "FibString"; "FibArray"; "FibDynamic"; "FibClosure";
     "FibClass"; "Fiber"; "Counter";

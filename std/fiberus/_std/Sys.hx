@@ -61,15 +61,7 @@ class Sys {
 	}
 
 	public static function systemName():String {
-		#if windows
-		return "Windows";
-		#elseif linux
-		return "Linux";
-		#elseif mac
-		return "Mac";
-		#else
-		return "Unknown";
-		#end
+		return untyped __fiberus__("fib_string_new(fib_os_system_name())");
 	}
 
 	public static function environment():Map<String, String> {
@@ -93,8 +85,7 @@ class Sys {
 	}
 
 	public static function getCwd():String {
-		// With a trailing separator (as on hxcpp/neko); getcwd's buffer is freed.
-		return untyped __fiberus__("({ char* _cwd = getcwd(NULL, 0); FibString* _s = NULL; if (_cwd) { size_t _n = strlen(_cwd); char _b[_n + 2]; memcpy(_b, _cwd, _n); if (_n == 0 || _b[_n - 1] != '/') _b[_n++] = '/'; _b[_n] = 0; free(_cwd); _s = fib_string_new(_b); } _s; })");
+		return untyped __fiberus__("({ char* _cwd = fib_os_getcwd(); FibString* _s = _cwd ? fib_string_new(_cwd) : NULL; free(_cwd); _s; })");
 	}
 
 	public static function setCwd(s:String):Void {
@@ -107,9 +98,9 @@ class Sys {
 
 	public static function putEnv(s:String, v:Null<String>):Void {
 		if (v == null) {
-			untyped __fiberus__("unsetenv(fib_string_data(", s, "))");
+			untyped __fiberus__("fib_os_putenv(fib_string_data(", s, "), NULL)");
 		} else {
-			untyped __fiberus__("setenv(fib_string_data(", s, "), fib_string_data(", v, "), 1)");
+			untyped __fiberus__("fib_os_putenv(fib_string_data(", s, "), fib_string_data(", v, "))");
 		}
 	}
 

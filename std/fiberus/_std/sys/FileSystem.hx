@@ -13,10 +13,7 @@ class FileSystem {
      * Check if path exists (file or directory).
      */
     public static function exists(path:String):Bool {
-        var fd = FD.open(path, OpenFlags.O_RDONLY, 0);
-        if (fd < 0) return false;
-        FD.close(fd);
-        return true;
+        return untyped __fiberus__("fib_os_path_exists(fib_string_data(", path, "))");
     }
     
     /**
@@ -35,13 +32,9 @@ class FileSystem {
      * value), times in ms with the nanosecond part kept.
      */
     public static function stat(path:String):FileStat {
-        var fd = FD.open(path, OpenFlags.O_RDONLY, 0);
-        if (fd < 0)
-            throw haxe.io.Error.Custom("stat: cannot open " + path + " (errno " + (-fd) + ")");
-        var raw:haxe.io.BytesData = untyped __fiberus__("({ struct stat st; FibBytesData* out = NULL; if (fib_io_fstat(", fd, ", &st) == 0) { double v[11] = { (double)st.st_gid, (double)st.st_uid, (double)st.st_atim.tv_sec * 1000.0 + st.st_atim.tv_nsec / 1e6, (double)st.st_mtim.tv_sec * 1000.0 + st.st_mtim.tv_nsec / 1e6, (double)st.st_ctim.tv_sec * 1000.0 + st.st_ctim.tv_nsec / 1e6, (double)st.st_size, (double)st.st_dev, (double)st.st_ino, (double)st.st_nlink, (double)st.st_rdev, (double)st.st_mode }; out = fib_bytes_from_data((const uint8_t*)v, sizeof v); } out; })");
-        FD.close(fd);
+        var raw:haxe.io.BytesData = untyped __fiberus__("({ double v[11]; FibBytesData* out = NULL; if (fib_os_stat_fields(fib_string_data(", path, "), v) == 0) { out = fib_bytes_from_data((const uint8_t*)v, sizeof v); } out; })");
         if (raw == null)
-            throw haxe.io.Error.Custom("stat: fstat failed for " + path);
+            throw haxe.io.Error.Custom("stat: failed for " + path);
         var b = haxe.io.Bytes.ofData(raw);
         return {
             gid: Std.int(b.getDouble(0)),
@@ -62,7 +55,7 @@ class FileSystem {
      * Get absolute path.
      */
     public static function fullPath(relPath:String):String {
-        var result:String = untyped __fiberus__("({ char* p = realpath(fib_string_data(", relPath, "), NULL); p ? fib_string_new(p) : NULL; })");
+        var result:String = untyped __fiberus__("({ char* p = fib_os_fullpath(fib_string_data(", relPath, ")); FibString* _s = p ? fib_string_new(p) : NULL; free(p); _s; })");
         if (result == null) {
             throw haxe.io.Error.Custom("Cannot resolve path: " + relPath);
         }
@@ -83,19 +76,9 @@ class FileSystem {
      * Check if path is a directory.
      */
     public static function isDirectory(path:String):Bool {
-        // Use stat syscall directly instead of relying on stat() method
-        var fd = FD.open(path, OpenFlags.O_RDONLY, 0);
-        if (fd < 0) return false;
-        var mode:Int = untyped __fiberus__("({ struct stat st; fib_io_fstat(", fd, ", &st); (int)st.st_mode; })");
-        FD.close(fd);
-        return (mode & 0x4000) != 0;  // S_IFDIR
+        return untyped __fiberus__("fib_os_is_directory(fib_string_data(", path, "))");
     }
-    
-    /**
-     * Create a directory. Recursive per the Haxe std contract: missing parents
-     * are created and an already existing directory is not an error (same
-     * walk as the hl/cpp std implementations).
-     */
+
     public static function createDirectory(path:String):Void {
         var path = haxe.io.Path.addTrailingSlash(path);
         var _p = null;
@@ -105,10 +88,11 @@ class FileSystem {
             path = _p;
         }
         for (part in parts) {
-            if (exists(part)) continue;
-            var ret:Int = untyped __fiberus__("mkdir(fib_string_data(", part, "), 0755)");
-            if (ret != 0) {
-                throw haxe.io.Error.Custom("Failed to create directory: " + part);
+            if (part.charCodeAt(part.length - 1) != ":".code && !exists(part)) {
+                var ret:Int = untyped __fiberus__("fib_os_mkdir(fib_string_data(", part, "))");
+                if (ret != 0) {
+                    throw haxe.io.Error.Custom("Failed to create directory: " + part);
+                }
             }
         }
     }

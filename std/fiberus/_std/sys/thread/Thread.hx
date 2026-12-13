@@ -106,7 +106,7 @@ class Thread {
 		if (!workersChecked) {
 			workersChecked = true;
 			if (Fiber.getWorkerCount() == 0) {
-				var cpus:Int = untyped __fiberus__("(int)sysconf(_SC_NPROCESSORS_ONLN)");
+				var cpus:Int = untyped __fiberus__("fib_os_cpu_count()");
 				if (cpus > 1)
 					Fiber.createWorkers(cpus - 1); // a no-op without -D multithreaded
 			}
